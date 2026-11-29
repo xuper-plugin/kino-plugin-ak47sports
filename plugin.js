@@ -411,30 +411,90 @@ export async function resolve(ref) {
 }
 
 // ─── Pantalla propia: tabs de categoría + buscador + botón (mismo diseño que rblive) ───
+//
+// Kino limita el state de la pantalla a 64 KB: se guarda compacto. Un ítem es [título, ref, logo, idCategoría];
+// "mix" = unos pocos canales de cada categoría (pestaña Todos), "cur" = los de la pestaña elegida (se cargan al tocarla).
 
-async function loadScreen() {
+const STATE_MAX = 54000;
+const MIX_PER_CAT = 6;
+const CUR_MAX = 150;
+
+const pk = (ref) => (ref.startsWith("ak47://L/") ? "~" + ref.slice(9) : ref);
+const upk = (r) => (r[0] === "~" ? "ak47://L/" + r.slice(1) : r);
+const pack = (ch, catId) => [ch.name, pk(ch.ref), ch.logo || "", catId];
+
+function addMix(st, found) {
+  for (const { cat, list } of found) {
+    st.tabs.push([cat.id, cat.name, cat.type, cat.api]);
+    for (const ch of list.slice(0, MIX_PER_CAT)) st.mix.push(pack(ch, cat.id));
+  }
+}
+
+function fit(st) {
+  let n = JSON.stringify(st).length;
+  while (n > STATE_MAX && (st.cur.length > 20 || st.mix.length > 20 || (st.res || []).length > 20)) {
+    for (const k of ["res", "cur", "mix"]) if (st[k] && st[k].length > 20) st[k].length = Math.floor(st[k].length * 0.8);
+    n = JSON.stringify(st).length;
+  }
+  return st;
+}
+
+async function loadScreen(prev) {
   const { host, cats } = await loadCategories(true);
   const found = await probe(host, cats, 0, PROBE_BATCH);
-  const seen = new Set();
-  return { items: itemsOf(found, seen), all: cats, probed: PROBE_BATCH, host };
+  const st = { host, all: cats.slice(PROBE_BATCH).map((c) => [c.id, c.name, c.type, c.api]), tabs: [], mix: [], cur: [], res: null,
+    tab: (prev && prev.tab) || "all", q: (prev && prev.q) || "" };
+  addMix(st, found);
+  if (st.tab !== "all" && !st.tabs.some((t) => t[0] === st.tab)) st.tab = "all";
+  return st;
 }
 
 async function loadMore(st) {
-  const cats = st.all || [];
-  const found = await probe(st.host, cats, st.probed, PROBE_BATCH);
-  const seen = new Set((st.items || []).map((it) => it.id + "|" + it.cat));
-  const more = itemsOf(found, seen);
-  return { items: (st.items || []).concat(more), all: cats, probed: st.probed + PROBE_BATCH, host: st.host };
+  const batch = st.all.splice(0, PROBE_BATCH).map(([id, name, type, api]) => ({ id, name, type, api }));
+  const lists = await pool(batch, 6, (c) => loadChannels(st.host, c));
+  const found = [];
+  batch.forEach((c, i) => { if (lists[i] && lists[i].length) found.push({ cat: c, list: lists[i] }); });
+  addMix(st, found);
 }
 
-function visibleItems(items, tab, q) {
-  let list = items || [];
-  if (tab && tab !== "all") list = list.filter((it) => it.cat === tab);
-  if (q) {
-    const ql = q.toLowerCase();
-    list = list.filter((it) => (it.title || "").toLowerCase().includes(ql) || (it.catName || "").toLowerCase().includes(ql));
+async function loadCur(st, catId) {
+  const t = st.tabs.find((x) => x[0] === catId);
+  st.cur = [];
+  if (!t) return;
+  const list = (await loadChannels(st.host, { id: t[0], name: t[1], type: t[2], api: t[3] })) || [];
+  st.cur = list.slice(0, CUR_MAX).map((ch) => pack(ch, catId));
+}
+
+/** Búsqueda sobre todo lo que ya se descargó en esta sesión (caché en memoria) + el mix. */
+function searchLoaded(st, q) {
+  const ql = q.toLowerCase();
+  const names = {};
+  st.tabs.forEach((t) => { names[t[0]] = t[1]; });
+  const out = [];
+  const seen = new Set();
+  const take = (it) => {
+    const k = it[1];
+    if (seen.has(k) || out.length >= 120) return;
+    if ((it[0] || "").toLowerCase().includes(ql) || (names[it[3]] || "").toLowerCase().includes(ql)) { seen.add(k); out.push(it); }
+  };
+  for (const [key, v] of CH_CACHE) {
+    const catId = key.slice(st.host.length);
+    if (!names[catId]) continue;
+    for (const ch of v.list) take(pack(ch, catId));
   }
-  return list;
+  st.mix.forEach(take);
+  return out;
+}
+
+function expand(st, arr) {
+  const names = {};
+  st.tabs.forEach((t) => { names[t[0]] = t[1]; });
+  return arr.map((it) => ({ id: "k" + hash(it[1]), ref: upk(it[1]), title: it[0], logo: it[2], cat: it[3], catName: names[it[3]] || "" }));
+}
+
+function shownItems(s) {
+  if (s.q) return s.res || s.mix.filter((it) => (it[0] || "").toLowerCase().includes(s.q.toLowerCase()));
+  return s.tab === "all" ? s.mix : s.cur;
 }
 
 /** Una fila con el logo, el nombre y la categoría; al tocar, reproduce. */
@@ -464,7 +524,6 @@ function channelRow(it) {
 
 export async function screen({ state }) {
   const s = state || {};
-  const items = s.items;
   const tab = s.tab || "all";
   const q = s.q || "";
 
@@ -483,26 +542,19 @@ export async function screen({ state }) {
     hint: "Buscar canal o categoría…", onChanged: { event: "search" } };
 
   let body;
-  if (items == null) {
+  if (!s.tabs) {
     body = { type: "Column", padding: 12, gap: 12, children: [search, { type: "CircularProgressIndicator", text: "Cargando…" }] };
   } else {
-    const seen = new Set();
-    const tabs = [{ value: "all", label: "Todos" }];
-    for (const it of items) {
-      if (seen.has(it.cat)) continue;
-      seen.add(it.cat);
-      tabs.push({ value: it.cat, label: it.catName });
-    }
+    const tabs = [{ value: "all", label: "Todos" }].concat(s.tabs.map((t) => ({ value: t[0], label: t[1] })));
     if (tabs.length > 2) {
       appBar.bottom = { type: "TabBar", tabs, value: tabs.some((t) => t.value === tab) ? tab : "all", onChanged: { event: "tab" } };
     }
-
-    const vis = visibleItems(items, tab, q);
+    const vis = expand(s, shownItems(Object.assign({}, s, { tab, q })));
     const children = [search];
     if (!vis.length) {
       children.push({ type: "emptyState", title: q ? "Sin resultados" : "Sin canales en vivo", icon: "live" });
     } else {
-      children.push({ type: "ListView", flex: 1, columns: 1, gap: 12, items: vis.slice(0, 300).map(channelRow) });
+      children.push({ type: "ListView", flex: 1, columns: 1, gap: 12, items: vis.map(channelRow) });
     }
     body = { type: "Column", padding: 12, gap: 12, children };
   }
@@ -512,25 +564,29 @@ export async function screen({ state }) {
 
 /**
  * screenEvent(): open/refresh cargan (consultan Remote Config); tick no toca la red si ya hay datos;
- * tab/search filtran, y un tab además sondea el siguiente lote de categorías.
+ * tab carga los canales de esa categoría (y sondea el siguiente lote de categorías); search busca en lo ya descargado.
  */
 export async function screenEvent({ name, value, state }) {
-  const s = state || {};
-  let st = s.items ? { items: s.items, all: s.all, probed: s.probed || 0, host: s.host } : null;
-  let tab = s.tab || "all";
-  let q = s.q || "";
+  let st = state && state.tabs ? state : null;
+  const prev = state || {};
 
-  if (name === "tab") {
-    tab = String(value == null ? "all" : value);
-    if (st && st.probed < (st.all || []).length) st = await loadMore(st);
+  if (name === "refresh" || !st) {
+    st = await loadScreen(prev);
+    if (st.tab !== "all") await loadCur(st, st.tab);
+    if (st.q) st.res = searchLoaded(st, st.q);
+  } else if (name === "tab") {
+    st.tab = String(value == null ? "all" : value);
+    st.q = "";
+    st.res = null;
+    if (st.all.length) await loadMore(st);
+    if (st.tab === "all") st.cur = [];
+    else await loadCur(st, st.tab);
   } else if (name === "search") {
-    q = String(value == null ? "" : value);
-  } else if (name === "refresh" || !st) {
-    st = await loadScreen();
+    st.q = String(value == null ? "" : value);
+    st.res = st.q ? searchLoaded(st, st.q) : null;
   }
-  if (!st) st = await loadScreen();
 
-  const ans = { state: { items: st.items, all: st.all, probed: st.probed, host: st.host, tab, q } };
+  const ans = { state: fit(st) };
   if (name === "refresh") ans.toast = "Lista actualizada";
   return ans;
 }

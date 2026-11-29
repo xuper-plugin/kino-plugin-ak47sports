@@ -1,7 +1,7 @@
 {
   "id": "ak47sports",
   "name": "AK47 Sports",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "apiVersion": 24,
   "entry": "plugin.js",
   "author": "xuper-plugin",
@@ -50,6 +50,6 @@
   },
   "signature": {
     "authorKey": "681128d1e13e1110d1745beb6eb521354ea3cafcbbb6649968b27c6c643b7993",
-    "value": "a558d760236383fd1af066d7545e65ad924e797fa71d20d41a3f698c82c37b7e0b456bc8bc156ce3513d3c0aaccd6c1c03e13cb4b665ba43ca6a951d6820be0e"
+    "value": "775efbd1f33088b9d60d24bd7067a119b287b90a91cf72d6fb429d9c7dd96b35185e5c22c906a3091c1c83ad98dedc763c08af360466d7f551674c3d1d38f306"
   }
 }
