@@ -1,14 +1,527 @@
-// Kino plugin: AK47 Sports — canales deportivos en vivo.
+// Kino plugin: Deportes en Vivo — RBLive (partidos) + AK47 Sports (canales) en un solo plugin.
 //
-// Flujo (APK app.aksports.live v1.7):
-//   1. Firebase Remote Config (proyecto ak47-sports) → api_url: el dominio ROTA, así que se pide en
-//      tiempo real en cada carga (si Firebase falla: último host bueno → host por defecto).
-//   2. {host}sports.txt (AES-128-CBC en base64) → [{cat:"{name,logo,type,api,visible}"}]
-//   3. type "custom": {host}{api} (AES) → [{channel:"{name,logo,links,visible}"}]
-//      type "m3u":    api es la URL absoluta de una lista M3U
-//   4. {host}{links} (AES) → fuentes [{name, link:"url|user-agent=…", api:"kid:key"}]  (DASH + ClearKey o HLS)
-// La clave AES va sellada en el manifest (secrets.aesKey); el IV es público.
+// RBLive:  tokens sfver → match/live (protobuf) → partidos por deporte. Reproducción: resolve DIRECTO
+//   (match/detail → /api/stream/detail → token ROT47 → .m3u8); si falla, kino.browser.capture (WebView).
+// AK47:    Firebase Remote Config (host en tiempo real) → sports.txt (AES-128-CBC) → categorías M3U/custom →
+//   fuentes HLS o DASH + ClearKey. La clave AES va sellada en el manifest (secrets.aesKey); el IV es público.
+// Cada fuente falla por separado: si una cae, la otra sigue funcionando.
 
+const DATA_EU = "https://apis-data-defra10.tcpwe138stya.ru";
+const DATA_US = "https://apis-data10.tcpwe138stya.ru";
+const DIGIT   = "snd";
+
+const H_DATA = {
+  "Origin":  "https://www.rbtvplus18.website",
+  "Referer": "https://www.rbtvplus18.website/es",
+  "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+};
+
+// Headers de la app nativa (rbapp) para el resolve directo vía API (sin WebView). El servidor
+// apis-data no pide firma; sólo este UA con formato rbapp/… y un origin/referer cualquiera.
+const RB_HDRS = {
+  "User-Agent": "rbapp/--dg-snd-app-324/3.0.324/android_31_12/Android/America_Bogota/es",
+  "Origin":  "https://www.rbtv77.com",
+  "Referer": "https://www.rbtv77.com/",
+};
+// Headers para reproducir el .m3u8 directo. El CDN (fhlsport…) acepta cualquier referer; xiaolin.live
+// es el que la app inyecta a los segmentos (STINJ en Firebase), así que lo usamos por si acaso.
+// CLAVE: "Accept-Encoding: identity" — el CDN entrega el .m3u8 con Content-Encoding: gzip y el
+// DataSource de ExoPlayer/Media3 NO lo descomprime, así que ve bytes gzip crudos y falla con
+// "Input does not start with #EXTM3U". Pidiendo identity, el servidor lo manda en texto plano.
+const STREAM_HDRS = {
+  "User-Agent": "Mozilla/5.0 (Linux; Android 12; Redmi Note 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+  "Referer": "https://xiaolin.live/",
+  "Origin":  "https://xiaolin.live",
+  "Accept-Encoding": "identity",
+};
+
+// ─── Base64 (sin btoa — QuickJS puede no tenerlo) ───────────────────────────
+
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// Decodifica base64 (std o url-safe) a Uint8Array. kino.fetch devuelve el
+// cuerpo con r.base64(); no existe r.arrayBuffer() en el sandbox de Kino.
+function unbase64(str) {
+  const s = String(str).replace(/-/g, "+").replace(/_/g, "/").replace(/[^A-Za-z0-9+/]/g, "");
+  const out = [];
+  for (let i = 0; i < s.length; i += 4) {
+    const a = B64.indexOf(s[i]), b = B64.indexOf(s[i+1]);
+    const c = s[i+2] ? B64.indexOf(s[i+2]) : -1;
+    const d = s[i+3] ? B64.indexOf(s[i+3]) : -1;
+    out.push((a << 2) | (b >> 4));
+    if (c >= 0) out.push(((b & 15) << 4) | (c >> 2));
+    if (d >= 0) out.push(((c & 3) << 6) | d);
+  }
+  return new Uint8Array(out);
+}
+
+/** Cuerpo de una respuesta kino.fetch como Uint8Array. */
+function bodyBytes(r) {
+  return unbase64(r.base64());
+}
+
+// ─── Protobuf helpers ────────────────────────────────────────────────────────
+
+function varint(buf, pos) {
+  let v = 0, s = 0;
+  while (pos < buf.length) {
+    const b = buf[pos++];
+    v |= (b & 0x7f) << s;
+    s += 7;
+    if (!(b & 0x80)) break;
+  }
+  return { v, pos };
+}
+
+/** Parser plano: devuelve {fieldNum: [valores]} para un bloque protobuf. */
+function parseFlat(buf) {
+  const out = {};
+  let pos = 0;
+  while (pos < buf.length) {
+    const { v: tag, pos: p1 } = varint(buf, pos);
+    pos = p1;
+    if (!tag) break;
+    const fn = tag >> 3;
+    const wt = tag & 7;
+    let val;
+    if (wt === 0) {
+      const r = varint(buf, pos); val = r.v; pos = r.pos;
+    } else if (wt === 1) {
+      val = buf.slice(pos, pos + 8); pos += 8;
+    } else if (wt === 2) {
+      const r = varint(buf, pos); pos = r.pos;
+      val = buf.slice(pos, pos + r.v); pos += r.v;
+    } else if (wt === 5) {
+      val = buf.slice(pos, pos + 4); pos += 4;
+    } else break;
+    (out[fn] || (out[fn] = [])).push(val);
+  }
+  return out;
+}
+
+function bytes2str(b) {
+  try {
+    let s = "";
+    for (let i = 0; i < b.length; i++) {
+      const c = b[i];
+      if (c < 128) s += String.fromCharCode(c);
+      else if ((c & 0xe0) === 0xc0 && i+1 < b.length) { s += String.fromCharCode(((c & 0x1f) << 6) | (b[++i] & 0x3f)); }
+      else if ((c & 0xf0) === 0xe0 && i+2 < b.length) { s += String.fromCharCode(((c & 0x0f) << 12) | ((b[++i] & 0x3f) << 6) | (b[++i] & 0x3f)); }
+      else s += "?";
+    }
+    return s;
+  } catch { return ""; }
+}
+
+/** Verificar que PBResponse.code == 200 y devolver field[10] (data). */
+function pbData(raw) {
+  if (!raw || raw.length < 4) return null;
+  const top = parseFlat(raw);
+  const code = (top[2] || [])[0];
+  // En éxito el campo 2 (code) se omite; sólo descartar si viene un code de error explícito.
+  if (code !== undefined && code !== 200 && code !== 0) {
+    kino.log(`[rblive] pb code=${code} msg=${bytes2str((top[3]||[])[0]||new Uint8Array())}`);
+    return null;
+  }
+  return (top[10] || [])[0] || null;
+}
+
+// ─── Tokens sfver ────────────────────────────────────────────────────────────
+// Mapa endpoint_id → path (IDs decimales del APK: ApiConstants.smali)
+const EP_MAP = {
+  100: "/api/match/live", 101: "/api/match/schedule", 190: "/api/match/count",
+  102: "/api/match/detail", 103: "/api/match/event",   104: "/api/match/statistic",
+  105: "/api/match/trend",  106: "/api/match/lineup",  107: "/api/match/analysis",
+  200: "/api/league/detail", 210: "/api/league/season/list",
+  220: "/api/league/match/list", 230: "/api/league/team/total/list",
+  231: "/api/league/player/total/list", 240: "/api/league/team/standing/list",
+};
+
+function parseBsTokens(raw) {
+  const tokens = {};
+  const top = parseFlat(raw);
+  const data = (top[10] || [])[0];
+  if (!(data instanceof Uint8Array)) return tokens;
+  // data = { 1: [ {1: epId, 2: sig}, ... ] }
+  const df = parseFlat(data);
+  for (const entryBuf of (df[1] || [])) {
+    if (!(entryBuf instanceof Uint8Array)) continue;
+    const ef = parseFlat(entryBuf);
+    const epId = (ef[1] || [])[0];
+    const sigBuf = (ef[2] || [])[0];
+    if (epId !== undefined && sigBuf instanceof Uint8Array) {
+      const path = EP_MAP[epId] || `ep_${epId}`;
+      tokens[path] = bytes2str(sigBuf);
+    }
+  }
+  return tokens;
+}
+
+async function fetchTokens() {
+  const tokens = {};
+  for (const [group, sportType] of [["home", 0], ["match", 1]]) {
+    const url = `${DATA_EU}/api/common/bs/${group}?sportType=${sportType}`;
+    const r = await kino.fetch(url, { headers: H_DATA });
+    if (!r.ok) { kino.log(`[rblive] bs/${group} ${r.status}`); continue; }
+    const raw = bodyBytes(r);
+    Object.assign(tokens, parseBsTokens(raw));
+  }
+  return tokens;
+}
+
+// ─── Match/live → lista de canales ──────────────────────────────────────────
+
+// PBSportType → segmento de URL del sitio (del enum del APK).
+const SPORT_SEG = {
+  1: "football", 2: "basketball", 3: "tennis", 4: "baseball", 6: "cricket",
+  7: "moto", 8: "rugby", 9: "american-football", 10: "aussie-rules", 11: "hockey",
+  12: "badminton", 13: "volleyball", 14: "fighting", 15: "cycling", 16: "handball",
+  17: "golf", 18: "darts", 19: "athletics",
+};
+function sportSegment(sport) { return SPORT_SEG[sport] || "football"; }
+
+// Inverso de SPORT_SEG: segmento de URL → PBSportType (para recuperar el deporte desde el ref en resolve).
+const SEG_SPORT = {};
+for (const k in SPORT_SEG) SEG_SPORT[SPORT_SEG[k]] = Number(k);
+
+function subStr(sub, field) {
+  const v = (sub[field] || [])[0];
+  return v instanceof Uint8Array ? bytes2str(v) : "";
+}
+
+/** Primera URL http(s) dentro de un sub-mensaje protobuf (recursivo). */
+function firstHttp(buf, depth) {
+  if (!(buf instanceof Uint8Array) || (depth || 0) > 3) return "";
+  const sub = parseFlat(buf);
+  for (const vals of Object.values(sub)) {
+    for (const v of vals) {
+      if (v instanceof Uint8Array) {
+        const s = bytes2str(v);
+        // quitar el sufijo de redimensión del CDN (…png!w80) para tener resolución completa
+        if (s.startsWith("http")) return s.split(/[\s"']/)[0].replace(/!.*$/, "");
+        const deep = firstHttp(v, (depth || 0) + 1);
+        if (deep) return deep;
+      }
+    }
+  }
+  return "";
+}
+
+/** URL de la página del partido en el sitio (el WebView la reproduce). */
+function matchWatchUrl(m) {
+  const seg    = sportSegment(m.sport);
+  const league = m.leagueSlug || "live";
+  const teams  = m.teamsSlug || "match";
+  return `https://www.rbtvplus18.website/es/${seg}/${league}-${m.matchId}/${teams}.html`;
+}
+
+/** Extrae entradas de match/live: {matchId, sport, title, teamsSlug, leagueSlug} */
+function parseLive(data) {
+  const matches = [];
+  const seen = new Set();
+
+  function walk(buf, depth) {
+    if (depth > 6) return;
+    const f = parseFlat(buf);
+    const mId   = (f[1] || [])[0];
+    const sport = (f[2] || [])[0];
+    const isMatch = typeof mId === "number" && mId >= 2_000_000 && mId <= 5_500_000 &&
+                    typeof sport === "number" && sport >= 1 && sport <= 90 && f[30];
+
+    if (isMatch && !seen.has(mId)) {
+      seen.add(mId);
+      // título: el sub-mensaje f30 con s2 = "Equipo A vs Equipo B"
+      let title = "";
+      for (const x of (f[30] || [])) {
+        if (!(x instanceof Uint8Array)) continue;
+        const t = subStr(parseFlat(x), 2);
+        if (t && t.includes(" vs ")) { title = t; break; }
+        if (t && !title) title = t;
+      }
+      // slug: cualquier sub-campo con s20 (equipos) y s21 (liga)
+      let teamsSlug = "", leagueSlug = "";
+      for (const vals of Object.values(f)) {
+        for (const x of vals) {
+          if (!(x instanceof Uint8Array) || x.length < 8) continue;
+          const sub = parseFlat(x);
+          const s20 = subStr(sub, 20);
+          if (s20 && /^[a-z0-9-]+$/.test(s20)) { teamsSlug = s20; leagueSlug = subStr(sub, 21); }
+        }
+      }
+      // logos de los equipos: campo 4 de cada PBDataTeam (f30[i].10). Vienen con el host viejo
+      // (tcrbg61levl.cfd, NXDOMAIN); teamLogo() lo cambia por el host actual.
+      const teamLogos = [];
+      for (const x of (f[30] || [])) {
+        if (!(x instanceof Uint8Array)) continue;
+        const tf = parseFlat(x);
+        const tv = tf[10] && tf[10][0] instanceof Uint8Array ? parseFlat(tf[10][0]) : null;
+        if (!tv) continue;
+        const lg = tv[4] && tv[4][0] instanceof Uint8Array ? bytes2str(tv[4][0]) : "";
+        teamLogos.push(lg);
+      }
+      matches.push({ matchId: mId, sport, title, teamsSlug, leagueSlug, homeLogo: teamLogos[0] || "", awayLogo: teamLogos[1] || "" });
+    }
+
+    for (const vals of Object.values(f)) {
+      for (const v of vals) {
+        if (v instanceof Uint8Array && v.length > 4) walk(v, depth + 1);
+      }
+    }
+  }
+
+  walk(data, 0);
+  return matches;
+}
+
+function sportLabel(sport) {
+  return { 1:"⚽", 2:"🏀", 3:"🎾", 4:"⚾", 6:"🏏", 7:"🏍", 8:"🏉", 9:"🏈", 10:"🏉",
+           11:"🏒", 12:"🏸", 13:"🏐", 14:"🥊", 15:"🚴", 16:"🤾", 17:"⛳", 18:"🎯", 19:"🏃" }[sport] || "🔴";
+}
+
+const SPORT_NAME = {
+  1:"Fútbol", 2:"Basketball", 3:"Tenis", 4:"Béisbol", 6:"Cricket", 7:"Motor",
+  8:"Rugby", 9:"Fútbol Americano", 10:"Fútbol Australiano", 11:"Hockey",
+  12:"Bádminton", 13:"Voleibol", 14:"Combate", 15:"Ciclismo", 16:"Balonmano",
+  17:"Golf", 18:"Dardos", 19:"Atletismo",
+};
+function sportName(sport) { return SPORT_NAME[sport] || "Otros"; }
+function sportCat(sport) { return SPORT_NAME[sport] ? String(sport) : "otros"; }
+
+// Color por deporte para la tarjeta genérica (los logos reales viven en un CDN que no resuelve).
+const SPORT_COLOR = {
+  1:"16a34a", 2:"ea580c", 3:"65a30d", 4:"dc2626", 6:"0891b2", 7:"7c3aed",
+  8:"b45309", 9:"9333ea", 10:"a16207", 11:"2563eb", 12:"db2777", 13:"0d9488",
+  14:"be123c", 15:"0284c7", 16:"ca8a04", 17:"15803d", 18:"78350f", 19:"4f46e5",
+};
+/** Acorta un texto con … para que el placeholder lo muestre grande y parejo. */
+function shortText(str, max) {
+  str = String(str).trim();
+  return str.length > max ? str.slice(0, max - 1).trim() + "…" : str;
+}
+
+const LOGO_HOST = "https://logos1.tcpwe138stya.ru";
+/**
+ * Corrige la URL del logo del equipo: el protobuf trae el host viejo (tcrbg61levl.cfd, que ya no
+ * resuelve). Se reemplaza por el host actual (LOGO_HOST) y se quita el sufijo de resize (!w80)
+ * para traer el logo a resolución completa. La ruta (/aelogo/... o /linlogo/...) se conserva.
+ */
+function teamLogo(raw) {
+  const m = String(raw || "").match(/https?:\/\/[^/]+(\/[^\s"']+)/);
+  return m ? LOGO_HOST + m[1].replace(/!.*$/, "") : "";
+}
+
+/** Placa de color con el título (cuando el equipo no tiene logo real). */
+function placaTitulo(m) {
+  const bg = SPORT_COLOR[m.sport] || "334155";
+  const raw = m.title || sportName(m.sport);
+  const vs = raw.split(/\s+vs\s+/i);
+  const text = vs.length === 2
+    ? `${shortText(vs[0], 16)}\nvs\n${shortText(vs[1], 16)}`
+    : shortText(raw, 22);
+  return `https://placehold.co/400x600/${bg}/ffffff/png?text=${encodeURIComponent(text)}`;
+}
+
+/**
+ * Imagen de tarjeta: el logo real del equipo local, encajado con su proporción (sin estirarlo a 2:3)
+ * sobre un fondo del color del deporte, vía el proxy de imágenes images.weserv.nl. Si el equipo no
+ * tiene logo, una placa de color con el título del partido.
+ */
+function matchImage(m) {
+  const bg = SPORT_COLOR[m.sport] || "334155";
+  const home = teamLogo(m.homeLogo);
+  if (home) {
+    const src = "ssl:" + home.replace(/^https?:\/\//, "");
+    return `https://images.weserv.nl/?url=${encodeURIComponent(src)}&w=400&h=600&fit=contain&cbg=${bg}&pad=24`;
+  }
+  return placaTitulo(m);
+}
+
+
+// ─── RBLive: partidos ────────────────────────────────────────────────────────
+const MATCHES_CACHE_KEY = "matches-cache";
+const MATCHES_TTL = 60 * 1000; // 60s: suaviza las múltiples llamadas (una por categoría) y refresca al rotar
+
+/**
+ * Descarga y parsea los partidos en vivo, con caché corta en kino.storage.
+ * Kino llama liveCategories + liveChannels (una por categoría) casi a la vez: la caché
+ * evita N peticiones a match/live (y el 429). Al expirar, un fetch nuevo trae los partidos rotados.
+ * force=true ignora la caché (para el refresco manual).
+ */
+async function fetchMatches(force) {
+  if (!force) {
+    try {
+      const cached = kino.storage.get(MATCHES_CACHE_KEY);
+      if (cached) { const arr = JSON.parse(cached); if (Array.isArray(arr)) return arr; }
+    } catch {}
+  }
+  const tokens = await fetchTokens();
+  const tokenLive = tokens["/api/match/live"];
+  if (!tokenLive) throw kino.error("unavailable", "no sfver token for match/live");
+
+  const url = `${DATA_EU}/sfver${tokenLive}/api/match/live?sportType=0&language=4&stream=true`;
+  const r = await kino.fetch(url, { headers: H_DATA });
+  if (!r.ok) throw kino.error("unavailable", `match/live ${r.status}`);
+
+  const data = pbData(bodyBytes(r));
+  if (!data) throw kino.error("unavailable", "match/live response invalid");
+
+  const matches = parseLive(data);
+  kino.log(`[rblive] ${matches.length} matches en vivo (force=${!!force})`);
+  try { kino.storage.set(MATCHES_CACHE_KEY, JSON.stringify(matches), { ttlMs: MATCHES_TTL }); } catch {}
+  return matches;
+}
+
+function matchToItem(m) {
+  const icon  = sportLabel(m.sport);
+  const title = m.title || `Match ${m.matchId}`;
+  return {
+    id:         `m${m.matchId}`,
+    ref:        matchWatchUrl(m),
+    title:      `${icon} ${title}`,
+    categoryId: sportCat(m.sport),
+    logo:       matchImage(m),
+  };
+}
+
+// ─── Resolve directo (sin WebView) ───────────────────────────────────────────
+
+/** ROT47 sobre bytes: descifra el token del stream en /api/stream/detail. Es su propia inversa. */
+function rot47Bytes(b) {
+  let o = "";
+  for (let i = 0; i < b.length; i++) {
+    const x = b[i];
+    o += (x >= 33 && x <= 126) ? String.fromCharCode(33 + (x - 33 + 47) % 94) : String.fromCharCode(x);
+  }
+  return o;
+}
+
+/**
+ * resolveDirect(watchUrl): replica el flujo nativo de la app (hallado por MITM) para el .m3u8 en
+ * ~1-2 s, sin WebView. matchId y deporte salen del propio ref. Pasos:
+ *  1. match/detail(matchId, sportType) [sfver] → canales con streamId (f1) y siteType (f9).
+ *  2. /api/stream/detail(…, siteType, continent, country, digit) → protobuf con el token ROT47.
+ *  3. ROT47(body) → el .m3u8 (host fhlsport…). Va por apis-data, NO por el muro "oklp" de /channel/detail.
+ * Devuelve {url, mime, headers} o null si algo falla (entonces resolve cae al WebView).
+ */
+async function resolveDirect(watchUrl) {
+  const mid = (watchUrl.match(/-(\d{6,8})\//) || [])[1];
+  const seg = (watchUrl.match(/\/es\/([a-z-]+)\//) || [])[1];
+  const sport = SEG_SPORT[seg];
+  if (!mid || !sport) { kino.log(`[rblive] directo: no pude extraer matchId/sport de ${watchUrl}`); return null; }
+
+  const tokens = await fetchTokens();
+  const mdTok = tokens["/api/match/detail"];
+  if (!mdTok) { kino.log("[rblive] directo: sin token match/detail"); return null; }
+
+  // geo (continent/country): el stream/detail los exige; fallback SA/CO.
+  let cont = "SA", ctry = "CO";
+  try {
+    const ui = await kino.fetch(`${DATA_EU}/api/user/info`, { headers: RB_HDRS });
+    if (ui.ok) {
+      const uf = parseFlat(pbData(bodyBytes(ui)) || new Uint8Array());
+      const c2 = (uf[2] || [])[0], c3 = (uf[3] || [])[0];
+      if (c2 instanceof Uint8Array) ctry = bytes2str(c2) || ctry;
+      if (c3 instanceof Uint8Array) cont = bytes2str(c3) || cont;
+    }
+  } catch {}
+
+  // match/detail → canales (streamId + siteType)
+  const md = await kino.fetch(`${DATA_EU}/sfver${mdTok}/api/match/detail?matchId=${mid}&sportType=${sport}&language=4&stream=true`, { headers: RB_HDRS });
+  if (!md.ok) { kino.log(`[rblive] directo: match/detail ${md.status}`); return null; }
+  const detail = pbData(bodyBytes(md));
+  if (!detail) { kino.log("[rblive] directo: match/detail sin data"); return null; }
+
+  const chans = [];
+  const top = parseFlat(detail);
+  for (const key in top) {
+    if (key === "1") continue;
+    for (const v of top[key]) {
+      if (!(v instanceof Uint8Array)) continue;
+      const f = parseFlat(v);
+      const sid = (f[1] || [])[0];
+      const site = (f[9] || [])[0];
+      if (typeof sid === "number" && sid > 100000 && typeof site === "number") {
+        chans.push({ sid, site, name: subStr(f, 3) });
+      }
+    }
+  }
+  kino.log(`[rblive] directo: m${mid} sport=${sport} geo=${cont}/${ctry} → ${chans.length} canales`);
+  if (!chans.length) return null;
+
+  // probar cada canal hasta obtener un .m3u8
+  for (const ch of chans) {
+    const url = `${DATA_EU}/api/stream/detail?matchId=${mid}&sportType=${sport}&streamId=${ch.sid}&siteType=${ch.site}&continent=${cont}&country=${ctry}&digit=${DIGIT}`;
+    const r = await kino.fetch(url, { headers: RB_HDRS });
+    if (!r.ok) { kino.log(`[rblive] directo: stream/detail ${ch.sid} ${r.status}`); continue; }
+    const dec = rot47Bytes(bodyBytes(r));
+    const m = dec.match(/https?:\/\/[^\s"'\x00-\x1f]+?\.m3u8(?:\?[^\s"'\x00-\x1f]*)?/);
+    if (m) {
+      kino.log(`[rblive] directo OK canal '${ch.name}' → ${m[0].slice(0, 110)}`);
+      return { url: m[0], mime: "application/x-mpegURL", headers: STREAM_HDRS };
+    }
+  }
+  kino.log("[rblive] directo: ningún canal dio m3u8");
+  return null;
+}
+
+/**
+ * resolve(ref): primero intenta el resolve DIRECTO (API nativa, ~1-2 s). Si no da stream,
+ * cae a kino.browser.capture: abre la página del partido en un WebView real, que ejecuta su
+ * propio JS (tokens sfver, firma, el check anti-bot "oklp"), y captura el .m3u8 con sus headers.
+ * ref = URL de la página del partido (ver matchWatchUrl).
+ */
+async function resolveRb(ref) {
+  const watchUrl = String(ref);
+  if (!/^https:\/\//.test(watchUrl)) throw kino.error("not_found", "invalid ref");
+
+  kino.log(`[rblive] resolve ${watchUrl}`);
+
+  // 1) Resolve directo (rápido). Ante cualquier fallo, cae al WebView.
+  try {
+    const direct = await resolveDirect(watchUrl);
+    if (direct) return direct;
+  } catch (e) {
+    kino.log(`[rblive] directo excepción: ${String(e).slice(0, 120)}`);
+  }
+
+  // 2) Fallback: WebView. Hasta 2 intentos: algunos partidos cargan la página pero disparan el .m3u8 tarde
+  // (justo al límite del timeout). Sólo se reintenta si la página se movió (redirección o
+  // varias peticiones) pero no alcanzó a soltar el stream; un partido realmente fuera de
+  // línea no da señales y no vale la pena hacer esperar otros 24 s al usuario.
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    // sin "match": usa el patrón de medios por defecto (m3u8, mpd, mp4, /hls/…) para no perder nada.
+    const opts = { timeoutMs: 24000 };
+    if (kino.browser.captureAll) { opts.captureAll = true; opts.returnCookiesOnTimeout = true; }
+    const cap = await kino.browser.capture(watchUrl, opts) || {};
+
+    const media = cap.media || [];
+    const reqs  = cap.requests || [];
+    kino.log(`[rblive] cap#${attempt} finalUrl=${cap.finalUrl} media=${media.length} reqs=${reqs.length} timedOut=${cap.timedOut}`);
+    media.slice(0, 5).forEach((m, i) => kino.log(`[rblive]  media[${i}] mime=${m.mime} ${String(m.url).slice(0, 120)}`));
+
+    const hls = media.find((m) => /\.m3u8/i.test(m.url)) || media[0];
+    if (hls) {
+      kino.log(`[rblive] OK (intento ${attempt}) ${String(hls.url).slice(0, 120)}`);
+      return {
+        url:  hls.url,
+        mime: hls.mime || "application/x-mpegURL",
+        headers: hls.headers || {},
+      };
+    }
+
+    const movedOn = (cap.finalUrl && cap.finalUrl !== watchUrl) || reqs.length > 3;
+    if (attempt === 1 && cap.timedOut && movedOn) {
+      kino.log(`[rblive] reintento: la página cargó pero el stream no disparó a tiempo`);
+      continue;
+    }
+    reqs.slice(0, 10).forEach((r, i) => kino.log(`[rblive]  req[${i}] ${String(r.url).slice(0, 120)}`));
+    break;
+  }
+
+  throw kino.error("unavailable", "Este partido no tiene transmisión disponible todavía. Prueba con otro o vuelve cuando empiece.");
+}
+
+// ─── AK47: canales ───────────────────────────────────────────────────────────
 const RC_URL = "https://firebaseremoteconfig.googleapis.com/v1/projects/987682933046/namespaces/firebase:fetch";
 const RC_KEY = "AIzaSyCOhPo6X5o8517oC_tFtH_L8ka3ElacTu0";
 const RC_APP_ID = "1:987682933046:android:b0d2f52255416b34cb0b97";
@@ -289,57 +802,6 @@ function itemsOf(found, seen) {
   return items;
 }
 
-// ─── Exports ─────────────────────────────────────────────────────────────────
-
-/** home(): una fila con los canales de las primeras categorías con señal. */
-export async function home() {
-  const { host, cats } = await loadCategories();
-  const found = await probe(host, cats, 0, PROBE_BATCH);
-  const items = [];
-  const ids = new Set();
-  for (const { cat, list } of found) {
-    for (const ch of list.slice(0, 30)) {
-      const it = toItem(ch, cat);
-      if (ids.has(it.id)) continue;
-      ids.add(it.id);
-      items.push(it);
-    }
-  }
-  if (!items.length) throw kino.error("unavailable", "no hay canales disponibles ahora");
-  return [{
-    id: "live-now",
-    title: "📺 Canales en vivo",
-    items: items.slice(0, 60).map((it) => ({
-      id: it.id, ref: it.ref, title: it.title, kind: "live",
-      ...(it.logo ? { poster: it.logo } : {}),
-    })),
-  }];
-}
-
-/** liveCategories(): las categorías con canales. */
-export async function liveCategories() {
-  const { host, cats } = await loadCategories();
-  const found = await probe(host, cats, 0, PROBE_BATCH);
-  const out = found.map(({ cat }) => ({ id: cat.id, title: cat.name, genre: "deportes" }));
-  return out.length ? out : [{ id: "otros", title: "Deportes", genre: "deportes" }];
-}
-
-/** liveChannels({categoryId}): los canales de ESA categoría. */
-export async function liveChannels(arg) {
-  const categoryId = arg && arg.categoryId;
-  const { host, cats } = await loadCategories();
-  const cat = cats.find((c) => c.id === categoryId);
-  if (!cat) return { items: [], next: null };
-  const list = (await loadChannels(host, cat)) || [];
-  return {
-    items: list.slice(0, 400).map((ch) => {
-      const it = toItem(ch, cat);
-      return { id: it.id, ref: it.ref, title: it.title, kind: "live", categoryId: cat.id, ...(it.logo ? { poster: it.logo } : {}) };
-    }),
-    next: null,
-  };
-}
-
 // ─── Resolve ─────────────────────────────────────────────────────────────────
 
 function mimeOf(url) {
@@ -396,8 +858,107 @@ async function resolveLinks(path) {
   throw kino.error("unavailable", "Este canal no tiene transmisión disponible ahora. Prueba con otro.");
 }
 
+// ─── Exports ─────────────────────────────────────────────────────────────────
+
+const isRbCat = (id) => /^\d+$/.test(String(id)) || id === "otros";
+
+async function rbSafe(fn, what) {
+  try { return await fn(); } catch (e) { kino.log(`[deportes] ${what}: ${String(e && e.message || e).slice(0, 120)}`); return null; }
+}
+
+/** home(): fila de partidos (RBLive) + fila de canales (AK47). Si una fuente cae, queda la otra. */
+export async function home() {
+  const [matches, ak] = await Promise.all([
+    rbSafe(() => fetchMatches(), "rb home"),
+    rbSafe(async () => {
+      const { host, cats } = await loadCategories();
+      return probe(host, cats, 0, PROBE_BATCH);
+    }, "ak home"),
+  ]);
+  const rows = [];
+  if (matches && matches.length) {
+    rows.push({
+      id: "live-matches",
+      title: "⚽ Partidos en vivo",
+      items: matches.slice(0, 60).map((m) => {
+        const it = matchToItem(m);
+        return { id: it.id, ref: it.ref, title: it.title, kind: "live", ...(it.logo ? { poster: it.logo } : {}) };
+      }),
+    });
+  }
+  const items = [];
+  const ids = new Set();
+  for (const { cat, list } of ak || []) {
+    for (const ch of list.slice(0, 30)) {
+      const it = toItem(ch, cat);
+      if (ids.has(it.id)) continue;
+      ids.add(it.id);
+      items.push(it);
+    }
+  }
+  if (items.length) {
+    rows.push({
+      id: "live-channels",
+      title: "📺 Canales en vivo",
+      items: items.slice(0, 60).map((it) => ({
+        id: it.id, ref: it.ref, title: it.title, kind: "live",
+        ...(it.logo ? { poster: it.logo } : {}),
+      })),
+    });
+  }
+  if (!rows.length) throw kino.error("unavailable", "no hay partidos ni canales disponibles ahora");
+  return rows;
+}
+
+/** liveCategories(): un deporte por cada tipo de partido en vivo + las categorías de canales con señal. */
+export async function liveCategories() {
+  const [matches, ak] = await Promise.all([
+    rbSafe(() => fetchMatches(), "rb cats"),
+    rbSafe(async () => {
+      const { host, cats } = await loadCategories();
+      return probe(host, cats, 0, PROBE_BATCH);
+    }, "ak cats"),
+  ]);
+  const out = [];
+  const seen = new Set();
+  for (const m of matches || []) {
+    const id = sportCat(m.sport);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, title: `${sportLabel(m.sport)} ${sportName(m.sport)}`, genre: "deportes" });
+  }
+  for (const { cat } of ak || []) out.push({ id: cat.id, title: `📺 ${cat.name}`, genre: "deportes" });
+  return out.length ? out : [{ id: "otros", title: "Deportes", genre: "deportes" }];
+}
+
+/** liveChannels({categoryId}): partidos (deporte) o canales (categoría AK47) según el id. */
+export async function liveChannels(arg) {
+  const categoryId = arg && arg.categoryId;
+  if (!categoryId || isRbCat(categoryId)) {
+    const matches = (await fetchMatches()) || [];
+    const list = categoryId ? matches.filter((m) => sportCat(m.sport) === categoryId) : matches;
+    return { items: list.slice(0, 200).map(matchToItem), next: null };
+  }
+  const { host, cats } = await loadCategories();
+  const cat = cats.find((c) => c.id === categoryId);
+  if (!cat) return { items: [], next: null };
+  const list = (await loadChannels(host, cat)) || [];
+  return {
+    items: list.slice(0, 400).map((ch) => {
+      const it = toItem(ch, cat);
+      return { id: it.id, ref: it.ref, title: it.title, kind: "live", categoryId: cat.id, ...(it.logo ? { poster: it.logo } : {}) };
+    }),
+    next: null,
+  };
+}
+
+// ─── Resolve ─────────────────────────────────────────────────────────────────
+
+const RB_WATCH = /^https:\/\/www\.rbtvplus18\.website\//;
+
 export async function resolve(ref) {
   const r = String(ref);
+  if (RB_WATCH.test(r)) return resolveRb(r);
   kino.log(`[ak47] resolve ${r.slice(0, 120)}`);
   if (r.startsWith("ak47://L/")) return resolveLinks(r.slice(9));
   if (r.startsWith("ak47://U/")) {
@@ -410,18 +971,29 @@ export async function resolve(ref) {
   throw kino.error("not_found", "ref inválido");
 }
 
-// ─── Pantalla propia: tabs de categoría + buscador + botón (mismo diseño que rblive) ───
+// ─── Pantalla propia: tabs (Todos · deportes de RBLive · categorías de AK47) + buscador + botón ───
 //
-// Kino limita el state de la pantalla a 64 KB: se guarda compacto. Un ítem es [título, ref, logo, idCategoría];
-// "mix" = unos pocos canales de cada categoría (pestaña Todos), "cur" = los de la pestaña elegida (se cargan al tocarla).
+// Kino limita el state de la pantalla a 64 KB, así que se guarda compacto:
+//   rb  = partidos  [título, ref sin prefijo, logo local, logo visita, deporte]
+//   mix = unos pocos canales de cada categoría AK47 [título, ref, logo, idCategoría]
+//   cur = canales de la pestaña AK47 elegida (se cargan al tocarla)
 
 const STATE_MAX = 54000;
 const MIX_PER_CAT = 6;
 const CUR_MAX = 150;
+const RB_MAX = 90;
+const RB_PREFIX = "https://www.rbtvplus18.website/es/";
 
 const pk = (ref) => (ref.startsWith("ak47://L/") ? "~" + ref.slice(9) : ref);
 const upk = (r) => (r[0] === "~" ? "ak47://L/" + r.slice(1) : r);
 const pack = (ch, catId) => [ch.name, pk(ch.ref), ch.logo || "", catId];
+const logoTail = (raw) => teamLogo(raw).slice(LOGO_HOST.length);
+
+function packMatch(m) {
+  const ref = matchWatchUrl(m);
+  return [m.title || `Match ${m.matchId}`, ref.startsWith(RB_PREFIX) ? ref.slice(RB_PREFIX.length) : ref,
+    logoTail(m.homeLogo), logoTail(m.awayLogo), m.sport];
+}
 
 function addMix(st, found) {
   for (const { cat, list } of found) {
@@ -432,24 +1004,40 @@ function addMix(st, found) {
 
 function fit(st) {
   let n = JSON.stringify(st).length;
-  while (n > STATE_MAX && (st.cur.length > 20 || st.mix.length > 20 || (st.res || []).length > 20)) {
-    for (const k of ["res", "cur", "mix"]) if (st[k] && st[k].length > 20) st[k].length = Math.floor(st[k].length * 0.8);
+  while (n > STATE_MAX && ["res", "cur", "mix", "rb"].some((k) => st[k] && st[k].length > 20)) {
+    for (const k of ["res", "cur", "mix", "rb"]) if (st[k] && st[k].length > 20) st[k].length = Math.floor(st[k].length * 0.85);
     n = JSON.stringify(st).length;
   }
   return st;
 }
 
+async function loadRb(force) {
+  const matches = await rbSafe(() => fetchMatches(force), "rb screen");
+  return (matches || []).slice(0, RB_MAX).map(packMatch);
+}
+
 async function loadScreen(prev) {
-  const { host, cats } = await loadCategories(true);
-  const found = await probe(host, cats, 0, PROBE_BATCH);
-  const st = { host, all: cats.slice(PROBE_BATCH).map((c) => [c.id, c.name, c.type, c.api]), tabs: [], mix: [], cur: [], res: null,
-    tab: (prev && prev.tab) || "all", q: (prev && prev.q) || "" };
-  addMix(st, found);
-  if (st.tab !== "all" && !st.tabs.some((t) => t[0] === st.tab)) st.tab = "all";
+  const [rb, ak] = await Promise.all([
+    loadRb(true),
+    rbSafe(async () => {
+      const { host, cats } = await loadCategories(true);
+      return { host, cats, found: await probe(host, cats, 0, PROBE_BATCH) };
+    }, "ak screen"),
+  ]);
+  const st = { rb, host: ak ? ak.host : "", all: ak ? ak.cats.slice(PROBE_BATCH).map((c) => [c.id, c.name, c.type, c.api]) : [],
+    tabs: [], mix: [], cur: [], res: null, tab: (prev && prev.tab) || "all", q: (prev && prev.q) || "" };
+  if (ak) addMix(st, ak.found);
+  validTab(st);
   return st;
 }
 
+function validTab(st) {
+  const ok = st.tab === "all" || st.tabs.some((t) => t[0] === st.tab) || st.rb.some((m) => "s" + m[4] === st.tab);
+  if (!ok) st.tab = "all";
+}
+
 async function loadMore(st) {
+  if (!st.host) return;
   const batch = st.all.splice(0, PROBE_BATCH).map(([id, name, type, api]) => ({ id, name, type, api }));
   const lists = await pool(batch, 6, (c) => loadChannels(st.host, c));
   const found = [];
@@ -460,12 +1048,12 @@ async function loadMore(st) {
 async function loadCur(st, catId) {
   const t = st.tabs.find((x) => x[0] === catId);
   st.cur = [];
-  if (!t) return;
+  if (!t || !st.host) return;
   const list = (await loadChannels(st.host, { id: t[0], name: t[1], type: t[2], api: t[3] })) || [];
   st.cur = list.slice(0, CUR_MAX).map((ch) => pack(ch, catId));
 }
 
-/** Búsqueda sobre todo lo que ya se descargó en esta sesión (caché en memoria) + el mix. */
+/** Búsqueda sobre todo lo ya descargado en esta sesión (caché en memoria) + el mix de canales. */
 function searchLoaded(st, q) {
   const ql = q.toLowerCase();
   const names = {};
@@ -486,31 +1074,67 @@ function searchLoaded(st, q) {
   return out;
 }
 
-function expand(st, arr) {
+const chanItems = (st, arr) => {
   const names = {};
   st.tabs.forEach((t) => { names[t[0]] = t[1]; });
-  return arr.map((it) => ({ id: "k" + hash(it[1]), ref: upk(it[1]), title: it[0], logo: it[2], cat: it[3], catName: names[it[3]] || "" }));
+  return arr.map((it) => ({ k: "c", id: "k" + hash(it[1]), ref: upk(it[1]), title: it[0], logo: it[2], catName: names[it[3]] || "" }));
+};
+
+const matchItems = (arr) => arr.map((m) => ({
+  k: "m", id: "m" + hash(m[1]), ref: m[1].startsWith("http") ? m[1] : RB_PREFIX + m[1], title: m[0],
+  home: m[2] ? LOGO_HOST + m[2] : "", away: m[3] ? LOGO_HOST + m[3] : "", icon: sportLabel(m[4]), catName: sportName(m[4]),
+}));
+
+/** Lo que muestra la pestaña actual: partidos y/o canales ya expandidos. */
+function visible(s) {
+  const q = (s.q || "").toLowerCase();
+  const tab = s.tab || "all";
+  if (q) {
+    const ms = s.rb.filter((m) => m[0].toLowerCase().includes(q) || sportName(m[4]).toLowerCase().includes(q));
+    const cs = s.res || s.mix.filter((it) => (it[0] || "").toLowerCase().includes(q));
+    return matchItems(ms).concat(chanItems(s, cs));
+  }
+  if (tab === "all") return matchItems(s.rb).concat(chanItems(s, s.mix));
+  if (tab[0] === "s" && !s.tabs.some((t) => t[0] === tab)) return matchItems(s.rb.filter((m) => "s" + m[4] === tab));
+  return chanItems(s, s.cur);
 }
 
-function shownItems(s) {
-  if (s.q) return s.res || s.mix.filter((it) => (it[0] || "").toLowerCase().includes(s.q.toLowerCase()));
-  return s.tab === "all" ? s.mix : s.cur;
+/** Fila de partido: escudos lado a lado, equipos y deporte. */
+function matchRow(it) {
+  const logo = (url) => {
+    const n = { type: "Image", aspect: "1:1", fit: "contain", width: 48, height: 48,
+      fallback: { type: "Text", text: it.icon, textAlign: "center", style: "h3" } };
+    if (url) n.url = url;
+    return n;
+  };
+  return {
+    type: "Card", variant: "filled", padding: 12,
+    onTap: { go: { play: { ref: it.ref, kind: "live", id: it.id, title: it.title } } },
+    children: [{
+      type: "Row", crossAxisAlignment: "center", gap: 12,
+      children: [
+        logo(it.home),
+        { type: "Text", text: "vs", color: "muted", style: "caption" },
+        logo(it.away),
+        { type: "Column", flex: 1, gap: 4, children: [
+          { type: "Text", text: it.title, style: "h5", maxLines: 2 },
+          { type: "Text", text: `${it.icon} ${it.catName}`, color: "muted", style: "caption" },
+        ] },
+      ],
+    }],
+  };
 }
 
-/** Una fila con el logo, el nombre y la categoría; al tocar, reproduce. */
+/** Fila de canal: logo, nombre y categoría. */
 function channelRow(it) {
   const logo = { type: "Image", aspect: "1:1", fit: "contain", width: 48, height: 48,
     fallback: { type: "Text", text: "📺", textAlign: "center", style: "h3" } };
   if (it.logo) logo.url = it.logo;
   return {
-    type: "Card",
-    variant: "filled",
-    padding: 12,
+    type: "Card", variant: "filled", padding: 12,
     onTap: { go: { play: { ref: it.ref, kind: "live", id: it.id, title: it.title } } },
     children: [{
-      type: "Row",
-      crossAxisAlignment: "center",
-      gap: 12,
+      type: "Row", crossAxisAlignment: "center", gap: 12,
       children: [
         logo,
         { type: "Column", flex: 1, gap: 4, children: [
@@ -528,33 +1152,37 @@ export async function screen({ state }) {
   const q = s.q || "";
 
   const appBar = {
-    type: "AppBar",
-    mergeWithKinoBar: true,
-    dense: true,
+    type: "AppBar", mergeWithKinoBar: true, dense: true,
     leading: { type: "IconButton", icon: "close", labelText: "Cerrar", onPressed: { go: { close: true } } },
     title: "En Vivo",
-    actions: [
-      { type: "IconButton", icon: "refresh", labelText: "Actualizar", onPressed: { event: "refresh" } },
-    ],
+    actions: [{ type: "IconButton", icon: "refresh", labelText: "Actualizar", onPressed: { event: "refresh" } }],
   };
 
   const search = { type: "TextField", key: "q", kind: "search", value: q,
-    hint: "Buscar canal o categoría…", onChanged: { event: "search" } };
+    hint: "Buscar equipo, canal o categoría…", onChanged: { event: "search" } };
 
   let body;
   if (!s.tabs) {
     body = { type: "Column", padding: 12, gap: 12, children: [search, { type: "CircularProgressIndicator", text: "Cargando…" }] };
   } else {
-    const tabs = [{ value: "all", label: "Todos" }].concat(s.tabs.map((t) => ({ value: t[0], label: t[1] })));
+    const tabs = [{ value: "all", label: "Todos" }];
+    const seen = new Set();
+    for (const m of s.rb) {
+      const v = "s" + m[4];
+      if (seen.has(v)) continue;
+      seen.add(v);
+      tabs.push({ value: v, label: `${sportLabel(m[4])} ${sportName(m[4])}` });
+    }
+    for (const t of s.tabs) tabs.push({ value: t[0], label: `📺 ${t[1]}` });
     if (tabs.length > 2) {
       appBar.bottom = { type: "TabBar", tabs, value: tabs.some((t) => t.value === tab) ? tab : "all", onChanged: { event: "tab" } };
     }
-    const vis = expand(s, shownItems(Object.assign({}, s, { tab, q })));
+    const vis = visible(Object.assign({}, s, { tab, q }));
     const children = [search];
     if (!vis.length) {
-      children.push({ type: "emptyState", title: q ? "Sin resultados" : "Sin canales en vivo", icon: "live" });
+      children.push({ type: "emptyState", title: q ? "Sin resultados" : "Nada en vivo ahora", icon: "live" });
     } else {
-      children.push({ type: "ListView", flex: 1, columns: 1, gap: 12, items: vis.map(channelRow) });
+      children.push({ type: "ListView", flex: 1, columns: 1, gap: 12, items: vis.map((it) => (it.k === "m" ? matchRow(it) : channelRow(it))) });
     }
     body = { type: "Column", padding: 12, gap: 12, children };
   }
@@ -563,24 +1191,27 @@ export async function screen({ state }) {
 }
 
 /**
- * screenEvent(): open/refresh cargan (consultan Remote Config); tick no toca la red si ya hay datos;
- * tab carga los canales de esa categoría (y sondea el siguiente lote de categorías); search busca en lo ya descargado.
+ * screenEvent(): open/refresh cargan ambas fuentes (consultan Remote Config); tick solo renueva los partidos;
+ * tab carga los canales de esa categoría (y el siguiente lote de categorías); search busca en lo ya descargado.
  */
 export async function screenEvent({ name, value, state }) {
-  let st = state && state.tabs ? state : null;
+  let st = state && state.tabs && state.rb ? state : null;
   const prev = state || {};
 
   if (name === "refresh" || !st) {
     st = await loadScreen(prev);
-    if (st.tab !== "all") await loadCur(st, st.tab);
+    if (st.tab !== "all" && st.tabs.some((t) => t[0] === st.tab)) await loadCur(st, st.tab);
     if (st.q) st.res = searchLoaded(st, st.q);
+  } else if (name === "tick") {
+    const rb = await loadRb(false);
+    if (rb.length) st.rb = rb;
   } else if (name === "tab") {
     st.tab = String(value == null ? "all" : value);
     st.q = "";
     st.res = null;
     if (st.all.length) await loadMore(st);
-    if (st.tab === "all") st.cur = [];
-    else await loadCur(st, st.tab);
+    if (st.tabs.some((t) => t[0] === st.tab)) await loadCur(st, st.tab);
+    else st.cur = [];
   } else if (name === "search") {
     st.q = String(value == null ? "" : value);
     st.res = st.q ? searchLoaded(st, st.q) : null;

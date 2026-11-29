@@ -1,19 +1,22 @@
 {
   "id": "ak47sports",
-  "name": "AK47 Sports",
-  "version": "1.1.2",
+  "name": "Deportes en Vivo",
+  "version": "2.0.1",
   "apiVersion": 24,
   "entry": "plugin.js",
   "author": "xuper-plugin",
   "discoverable": true,
-  "description": "Canales deportivos en vivo de AK47 Sports: fútbol, cricket, NBA, UFC, F1 y más. Lista por categoría, buscador y reproducción directa.",
+  "description": "Partidos en vivo de RBLive y canales deportivos de AK47 Sports en un solo plugin: fútbol, basketball, tenis, NBA, UFC, F1 y más. Pestañas por deporte y categoría, buscador y reproducción directa.",
   "categories": [
     "live"
   ],
   "icon": "icon.png",
   "color": "#dc2626",
   "hosts": [
-    "firebaseremoteconfig.googleapis.com"
+    "firebaseremoteconfig.googleapis.com",
+    "apis-data-defra10.tcpwe138stya.ru",
+    "apis-data10.tcpwe138stya.ru",
+    "www.rbtvplus18.website"
   ],
   "fetchHosts": "any",
   "liveStreamHosts": "any",
@@ -37,7 +40,7 @@
       "labelEn": "Open Live"
     },
     "every": {
-      "ms": 300000,
+      "ms": 60000,
       "event": "tick"
     }
   },
@@ -50,6 +53,7 @@
   },
   "signature": {
     "authorKey": "681128d1e13e1110d1745beb6eb521354ea3cafcbbb6649968b27c6c643b7993",
-    "value": "16f92cc2936933b969e6ef32eefec2d72620fd3847e7c775b81f21f49b61d41580a5d9b13b9eda33ed47ce7b4ee1d95696f75fd241a47f4dba5ac0ef4c33dd02"
-  }
+    "value": "1f4faa786c3e5eba419ffbd4434dc2c91db969728f08d6a6af7cb53f251b5d71f8eeab47621fde846720740d17b3a3d40a6df6d241d872f730c209a9b7ba3f0a"
+  },
+  "browser": true
 }
