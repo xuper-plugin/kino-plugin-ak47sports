@@ -1,3 +1,5 @@
 kino-author-key.pem
 .kino-secrets.json
 .kino-shared.json
+.kino-cookies.json
+.kino-storage.json

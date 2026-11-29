@@ -1,337 +1,461 @@
-// Kino plugin: AK47 Sports
-// Canales deportivos en vivo (fútbol, cricket, basketball, hockey, etc.)
+// Kino plugin: AK47 Sports — canales deportivos en vivo.
 //
-// Flujo (reverse-engineered del APK app.aksports.live v1.7):
-//   1. Firebase Remote Config → api_host (default: https://zerohazaarop.store/)
-//   2. GET {api_host}app.txt → JSON con config + lista de categorías
-//   3. Para cada categoría: GET {categoria.api} → JSON array de canales
-//   4. resolve(ref):
-//      - Si canal tiene "api" → GET {canal.api} → extrae URL del stream
-//      - Si no → usa "link" directamente como URL de stream
-//
-// Estructura del JSON de cada canal (w5.g del APK):
-//   { name, link, api?, tokenApi?, audio?, scheme?, secure_decoder?, visible? }
+// Flujo (APK app.aksports.live v1.7):
+//   1. Firebase Remote Config (proyecto ak47-sports) → api_url: el dominio ROTA, así que se pide en
+//      tiempo real en cada carga (si Firebase falla: último host bueno → host por defecto).
+//   2. {host}sports.txt (AES-128-CBC en base64) → [{cat:"{name,logo,type,api,visible}"}]
+//   3. type "custom": {host}{api} (AES) → [{channel:"{name,logo,links,visible}"}]
+//      type "m3u":    api es la URL absoluta de una lista M3U
+//   4. {host}{links} (AES) → fuentes [{name, link:"url|user-agent=…", api:"kid:key"}]  (DASH + ClearKey o HLS)
+// La clave AES va sellada en el manifest (secrets.aesKey); el IV es público.
 
-// ─── Config ──────────────────────────────────────────────────────────────────
+const RC_URL = "https://firebaseremoteconfig.googleapis.com/v1/projects/987682933046/namespaces/firebase:fetch";
+const RC_KEY = "AIzaSyCOhPo6X5o8517oC_tFtH_L8ka3ElacTu0";
+const RC_APP_ID = "1:987682933046:android:b0d2f52255416b34cb0b97";
+const RC_PKG = "app.aksports.live";
+const DEFAULT_HOST = "https://alexander-4n8.pages.dev/";
+const AES_IV = "k5K4nN7oU8hL6l19";
+const LAST_HOST_KEY = "ak47-last-host";
+const IID_KEY = "ak47-iid";
+const H_API = { "User-Agent": "okhttp/4.12.0" };
 
-// Firebase Remote Config del APK (proyecto: ak47-sports, clave: api_url)
-// Se guarda en SharedPreferences como "api_host". Hardcodeamos el default conocido;
-// el usuario puede sobreescribirlo desde settings si rota.
-const DEFAULT_API = "https://zerohazaarop.store/";
+const HOST_MEMO_MS = 30 * 1000;     // varias llamadas seguidas (categorías + canales) comparten una consulta
+const CH_TTL = 2 * 60 * 1000;
+const PROBE_BATCH = 30;             // categorías que se sondean por llamada (límite: 60 peticiones/llamada)
+const CH_CACHE = new Map();
+let CATS_MEMO = null;
 
-function apiBase() {
-  try {
-    const s = kino.storage.get("ak47_api_base");
-    if (s && s.startsWith("https://")) return s.endsWith("/") ? s : s + "/";
-  } catch {}
-  return DEFAULT_API;
+// ─── Utilidades ──────────────────────────────────────────────────────────────
+
+function hash(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
 }
 
-// ─── JSON parsing ────────────────────────────────────────────────────────────
-
-/**
- * Parsea texto a JSON. El APK puede devolver el contenido en texto plano o
- * codificado en base64. Se intenta ambas formas.
- */
-function parseJson(text) {
-  if (!text) return null;
-  let t = text.trim();
-  if (!t) return null;
-  // Texto plano
-  if (t.startsWith("[") || t.startsWith("{")) {
-    try { return JSON.parse(t); } catch {}
-  }
-  // Podría estar en base64
-  try {
-    const decoded = atob(t).trim();
-    if (decoded.startsWith("[") || decoded.startsWith("{")) {
-      return JSON.parse(decoded);
+/** Corre fn sobre items con n en paralelo; un fallo deja null en esa posición. */
+async function pool(items, n, fn) {
+  const out = new Array(items.length).fill(null);
+  let i = 0;
+  const worker = async () => {
+    while (i < items.length) {
+      const k = i++;
+      try { out[k] = await fn(items[k]); } catch (e) { out[k] = null; }
     }
-  } catch {}
-  // Último intento
-  try { return JSON.parse(t); } catch { return null; }
-}
-
-/**
- * Extrae un array desde distintas estructuras posibles de respuesta.
- * El APK usa "list" como clave principal para categorías y canales.
- */
-function extractArray(data) {
-  if (Array.isArray(data)) return data;
-  if (!data || typeof data !== "object") return [];
-  for (const key of ["list", "data", "channels", "categories", "items"]) {
-    if (Array.isArray(data[key])) return data[key];
-  }
-  return [];
-}
-
-// ─── Caché ───────────────────────────────────────────────────────────────────
-
-const CFG_KEY    = "ak47-cfg";
-const CFG_TTL    = 5 * 60 * 1000;   // 5 min: las categorías cambian poco
-const CH_KEY_PFX = "ak47-ch-";
-const CH_TTL     = 2 * 60 * 1000;   // 2 min: los canales son más dinámicos
-
-async function fetchAppConfig(force) {
-  if (!force) {
-    try {
-      const c = kino.storage.get(CFG_KEY);
-      if (c) return JSON.parse(c);
-    } catch {}
-  }
-  const url = apiBase() + "app.txt";
-  kino.log(`[ak47] GET ${url}`);
-  const r = await kino.fetch(url);
-  if (!r.ok) throw kino.error("unavailable", `app.txt devolvió ${r.status}`);
-  const cfg = parseJson(r.text());
-  if (!cfg) throw kino.error("unavailable", "app.txt tiene formato inesperado");
-  kino.log(`[ak47] config OK, telegram=${cfg.telegram_url || "-"}`);
-  try { kino.storage.set(CFG_KEY, JSON.stringify(cfg), { ttlMs: CFG_TTL }); } catch {}
-  return cfg;
-}
-
-async function fetchCategoryChannels(catApiUrl, force) {
-  const cacheKey = CH_KEY_PFX + catApiUrl;
-  if (!force) {
-    try {
-      const c = kino.storage.get(cacheKey);
-      if (c) return JSON.parse(c);
-    } catch {}
-  }
-  kino.log(`[ak47] GET channels ${catApiUrl}`);
-  const r = await kino.fetch(catApiUrl);
-  if (!r.ok) throw kino.error("unavailable", `channels ${r.status}`);
-  const data = parseJson(r.text());
-  if (!data) throw kino.error("unavailable", "channel list inválida");
-  const channels = extractArray(data)
-    .filter((ch) => ch.visible !== false && ch.link)
-    .map((ch) => ({
-      name: String(ch.name || ""),
-      link: String(ch.link || ""),
-      api:  ch.api  ? String(ch.api)  : "",
-      logo: String(ch.logo || ch.image || ""),
-    }));
-  kino.log(`[ak47] ${channels.length} canales desde ${catApiUrl}`);
-  try { kino.storage.set(cacheKey, JSON.stringify(channels), { ttlMs: CH_TTL }); } catch {}
-  return channels;
-}
-
-// ─── Modelos ─────────────────────────────────────────────────────────────────
-
-/**
- * Parsea la lista de categorías desde app.txt.
- * Cada categoría tiene: name (sin prefijo "psp_"), logo, api, type.
- */
-function parseCategories(cfg) {
-  return extractArray(cfg)
-    .filter((cat) => cat.api && cat.name)
-    .map((cat, i) => ({
-      id:   encodeURIComponent(cat.api),
-      name: String(cat.name).replace(/^psp_/i, ""),
-      logo: cat.logo || "",
-      api:  cat.api,
-      type: cat.type || "",
-      pos:  i,
-    }));
-}
-
-/**
- * Ref de un canal:
- *   - Con api:  "ak47://api={api}&link={link}"   → resolve() llama al api primero
- *   - Sin api:  la URL del stream directo
- * Usar ref corto y legible para el log de Kino.
- */
-function channelRef(ch) {
-  if (ch.api) return `ak47://api=${encodeURIComponent(ch.api)}&link=${encodeURIComponent(ch.link)}`;
-  return ch.link;
-}
-
-function channelItem(ch, catId) {
-  return {
-    id:         encodeURIComponent(ch.name + "|" + ch.link).slice(0, 80),
-    ref:        channelRef(ch),
-    title:      ch.name,
-    kind:       "live",
-    categoryId: catId,
-    ...(ch.logo ? { poster: ch.logo } : {}),
   };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  return out;
 }
 
-function guessStreamMime(url) {
-  if (/\.mpd(\?|$)/i.test(url))  return "application/dash+xml";
-  if (/\.(ts|mts)(\?|$)/i.test(url)) return "video/mp2t";
-  return "application/x-mpegURL"; // HLS por defecto
+function normHost(u) {
+  const s = String(u || "").trim();
+  if (!/^https:\/\/[^/\s]+/i.test(s)) return "";
+  return s.endsWith("/") ? s : s + "/";
 }
 
-// ─── Exports principales ─────────────────────────────────────────────────────
+/** Un elemento puede venir como objeto o como JSON dentro de un string, a veces bajo una clave ({cat:"…"}). */
+function unwrap(x, key) {
+  let v = x;
+  if (v && typeof v === "object" && key && v[key] !== undefined) v = v[key];
+  if (typeof v === "string") { try { v = JSON.parse(v); } catch (e) { return null; } }
+  return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+}
 
-export async function home() {
-  const cfg  = await fetchAppConfig();
-  const cats = parseCategories(cfg);
-  if (!cats.length) throw kino.error("unavailable", "Sin categorías en app.txt");
+function aes(text) {
+  const t = String(text || "").trim();
+  if (!t || t[0] === "<") return null;                 // la página "Welcome" de pages.dev = el archivo ya no existe
+  if (t[0] === "[" || t[0] === "{") return t;
+  try {
+    return kino.crypto.decrypt("aes-128-cbc", {
+      key: kino.secret("aesKey"),
+      iv: AES_IV, ivEncoding: "utf8",
+      data: t, inputEncoding: "base64",
+      outputEncoding: "utf8",
+    });
+  } catch (e) { return null; }
+}
 
-  const sections = [];
-  // Cargamos las primeras 8 categorías para home; el resto solo en liveChannels.
-  for (const cat of cats.slice(0, 8)) {
-    try {
-      const chs = await fetchCategoryChannels(cat.api);
-      if (!chs.length) continue;
-      sections.push({
-        id:    cat.id,
-        title: cat.name,
-        items: chs.slice(0, 20).map((ch) => channelItem(ch, cat.id)),
-      });
-    } catch (e) {
-      kino.log(`[ak47] home: fallo ${cat.name}: ${e}`);
+async function apiText(url) {
+  const r = await kino.fetch(url, { headers: H_API });
+  if (!r.ok) { kino.log(`[ak47] ${r.status} ${url.slice(0, 90)}`); return null; }
+  return r.text();
+}
+
+async function apiJson(url) {
+  const t = await apiText(url);
+  if (t == null) return null;
+  const d = aes(t);
+  if (d == null) return null;
+  try { return JSON.parse(d); } catch (e) { return null; }
+}
+
+// ─── Remote Config (host en tiempo real) ─────────────────────────────────────
+
+function installId() {
+  try { const v = kino.storage.get(IID_KEY); if (v) return v; } catch (e) {}
+  const abc = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+  let id = "c";
+  for (let i = 0; i < 21; i++) id += abc[Math.floor(Math.random() * abc.length)];
+  try { kino.storage.set(IID_KEY, id); } catch (e) {}
+  return id;
+}
+
+async function remoteHost() {
+  try {
+    const r = await kino.fetch(RC_URL, {
+      method: "POST",
+      headers: { "X-Goog-Api-Key": RC_KEY, "X-Android-Package": RC_PKG, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        appId: RC_APP_ID, appInstanceId: installId(), appInstanceIdToken: "",
+        sdkVersion: "22.0.0", languageCode: "en-US", platformVersion: "33", timeZone: "UTC", packageName: RC_PKG,
+      }),
+    });
+    if (!r.ok) { kino.log(`[ak47] remote config ${r.status}`); return ""; }
+    const e = (JSON.parse(r.text()) || {}).entries || {};
+    return normHost(e.api_url || e.api_host);
+  } catch (e) {
+    kino.log(`[ak47] remote config error: ${String(e).slice(0, 100)}`);
+    return "";
+  }
+}
+
+// ─── Categorías y canales ────────────────────────────────────────────────────
+
+async function loadCategories(force) {
+  if (!force && CATS_MEMO && Date.now() - CATS_MEMO.at < HOST_MEMO_MS) return CATS_MEMO;
+
+  const cands = [];
+  const rc = await remoteHost();
+  if (rc) cands.push(rc);
+  try { const l = normHost(kino.storage.get(LAST_HOST_KEY)); if (l && !cands.includes(l)) cands.push(l); } catch (e) {}
+  if (!cands.includes(DEFAULT_HOST)) cands.push(DEFAULT_HOST);
+
+  for (const host of cands) {
+    const arr = await apiJson(host + "sports.txt");
+    if (!Array.isArray(arr) || !arr.length) { kino.log(`[ak47] sports.txt no disponible en ${host}`); continue; }
+    const seen = new Set();
+    const cats = [];
+    for (const x of arr) {
+      const c = unwrap(x, "cat");
+      if (!c || c.visible === false || !c.name || !c.api) continue;
+      const type = String(c.type || "custom");
+      const api = String(c.api);
+      const k = type + "|" + api;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      cats.push({ id: "c" + hash(k), name: String(c.name).trim(), type, api });
+    }
+    if (!cats.length) continue;
+    try { kino.storage.set(LAST_HOST_KEY, host); } catch (e) {}
+    kino.log(`[ak47] host=${host} categorías=${cats.length}`);
+    CATS_MEMO = { at: Date.now(), host, cats };
+    return CATS_MEMO;
+  }
+  throw kino.error("unavailable", "No se pudo leer la lista de AK47 Sports (¿cambió el servidor?)");
+}
+
+/** "kid:key" (32 hex cada uno, varios separados por coma) → { kid: key } o null. */
+function clearKeys(s) {
+  const keys = {};
+  let n = 0;
+  for (const part of String(s || "").split(",")) {
+    const m = part.trim().match(/^([0-9a-f]{32}):([0-9a-f]{32})$/i);
+    if (m) { keys[m[1].toLowerCase()] = m[2].toLowerCase(); n++; }
+  }
+  return n ? keys : null;
+}
+
+/** "url|user-agent=…&referer=…" → { url, headers }. */
+function parseLink(raw) {
+  const s = String(raw || "").replace(/[\\\]"]/g, "").trim();
+  const i = s.indexOf("|");
+  const url = (i < 0 ? s : s.slice(0, i)).trim();
+  const headers = {};
+  if (i >= 0) {
+    const names = { "user-agent": "User-Agent", referer: "Referer", referrer: "Referer", origin: "Origin", cookie: "Cookie" };
+    for (const part of s.slice(i + 1).split(/[&|]/)) {
+      const j = part.indexOf("=");
+      if (j < 1) continue;
+      const name = names[part.slice(0, j).trim().toLowerCase()];
+      if (name) headers[name] = part.slice(j + 1).trim();
     }
   }
-  if (!sections.length) throw kino.error("unavailable", "Sin canales disponibles");
-  return sections;
+  return { url, headers };
 }
 
-export async function liveCategories() {
-  const cfg = await fetchAppConfig();
-  return parseCategories(cfg).map((cat) => ({
-    id:    cat.id,
-    title: cat.name,
-    genre: "deportes",
-  }));
+function streamRef(s) {
+  const hasH = s.headers && Object.keys(s.headers).length;
+  if (!hasH && !s.keys) return s.url;
+  return "ak47://U/" + encodeURIComponent(JSON.stringify({ u: s.url, h: s.headers || {}, k: s.keys || null }));
 }
 
-export async function liveChannels({ categoryId }) {
-  const catApi = decodeURIComponent(categoryId);
-  const chs    = await fetchCategoryChannels(catApi);
-  return { items: chs.map((ch) => channelItem(ch, categoryId)), next: null };
-}
-
-// ─── Resolve ─────────────────────────────────────────────────────────────────
-
-/**
- * resolve(ref): convierte un ref de canal en una URL de stream lista para ExoPlayer.
- *
- * Casos:
- *   1. ak47://api=...&link=...  → llama al endpoint "api" para token/URL dinámica;
- *      si falla, cae al "link" directo.
- *   2. URL directa (https://...)→ la usa tal cual.
- *
- * El endpoint "api" puede devolver distintos formatos:
- *   - { link: "...", playlist?: "..." }
- *   - [ { link: "...", ... } ]    (array)
- *   - { playlist: "..." }         (solo playlist M3U)
- */
-export async function resolve(ref) {
-  const r = String(ref);
-  kino.log(`[ak47] resolve ${r.slice(0, 120)}`);
-
-  // ── Formato ak47://api=&link= ───────────────────────────────────────────
-  if (r.startsWith("ak47://")) {
-    const params = new URLSearchParams(r.slice("ak47://".length));
-    const apiUrl  = decodeURIComponent(params.get("api") || "");
-    const linkUrl = decodeURIComponent(params.get("link") || "");
-
-    if (apiUrl.startsWith("http")) {
-      try {
-        const ar = await kino.fetch(apiUrl);
-        if (ar.ok) {
-          const body = ar.text();
-          // ¿El api devolvió una URL directa (m3u8)?
-          const trimmed = body.trim();
-          if (trimmed.startsWith("http") && !trimmed.includes("\n")) {
-            kino.log(`[ak47] resolve api → URL directa`);
-            return { url: trimmed, mime: guessStreamMime(trimmed) };
-          }
-          // ¿JSON?
-          const data = parseJson(body);
-          if (data) {
-            // Formato array: [ { link: "..." } ]
-            const first = Array.isArray(data) ? data[0] : data;
-            const streamUrl = first.link || first.url || first.stream || first.hls || first.m3u8;
-            if (streamUrl && streamUrl.startsWith("http")) {
-              kino.log(`[ak47] resolve api → JSON.link`);
-              return { url: streamUrl, mime: guessStreamMime(streamUrl) };
-            }
-            // Formato { playlist: "..." }
-            if (first.playlist && first.playlist.startsWith("http")) {
-              const pl = first.playlist.includes("|")
-                ? first.playlist.split("|")[0] : first.playlist;
-              kino.log(`[ak47] resolve api → JSON.playlist`);
-              return { url: pl, mime: "application/x-mpegURL" };
-            }
-          }
-          // ¿M3U8 en texto plano?
-          if (trimmed.startsWith("#EXTM3U")) {
-            // Poco probable que el api devuelva el M3U directamente, pero por si acaso
-            kino.log(`[ak47] resolve api → M3U inline (inesperado)`);
-            // No podemos pasar texto inline como stream; usar el apiUrl como URL del playlist
-            return { url: apiUrl, mime: "application/x-mpegURL" };
-          }
-        } else {
-          kino.log(`[ak47] resolve api ${ar.status}`);
-        }
-      } catch (e) {
-        kino.log(`[ak47] resolve api error: ${String(e).slice(0, 100)}`);
+function parseM3u(text) {
+  const out = [];
+  let cur = null;
+  for (const raw of String(text).split(/\r?\n/)) {
+    const l = raw.trim();
+    if (!l) continue;
+    if (l.startsWith("#EXTINF")) {
+      const c = l.indexOf(",", Math.max(l.lastIndexOf('"'), 0));
+      const name = c >= 0 ? l.slice(c + 1).trim() : "";
+      cur = {
+        name: name || (l.match(/tvg-name="([^"]*)"/) || [])[1] || "",
+        logo: (l.match(/tvg-logo="([^"]*)"/) || [])[1] || "",
+        headers: {}, keys: null,
+      };
+    } else if (cur && l.startsWith("#EXTVLCOPT:")) {
+      const m = l.slice(11), j = m.indexOf("=");
+      if (j > 0) {
+        const k = m.slice(0, j).toLowerCase(), v = m.slice(j + 1);
+        if (k === "http-user-agent") cur.headers["User-Agent"] = v;
+        else if (k === "http-referrer" || k === "http-referer") cur.headers.Referer = v;
+        else if (k === "http-origin") cur.headers.Origin = v;
       }
-    }
-
-    // Fallback: link directo
-    if (linkUrl.startsWith("http")) {
-      kino.log(`[ak47] resolve → fallback link directo`);
-      return { url: linkUrl, mime: guessStreamMime(linkUrl) };
-    }
-    throw kino.error("unavailable", "No se pudo resolver el canal");
-  }
-
-  // ── URL directa ────────────────────────────────────────────────────────
-  if (r.startsWith("http")) {
-    return { url: r, mime: guessStreamMime(r) };
-  }
-
-  throw kino.error("not_found", "Ref inválido");
-}
-
-// ─── Pantalla propia ──────────────────────────────────────────────────────────
-
-async function loadScreenItems(force) {
-  const cfg  = await fetchAppConfig(force);
-  const cats = parseCategories(cfg);
-  const items = [];
-  for (const cat of cats) {
-    try {
-      const chs = await fetchCategoryChannels(cat.api, force);
-      for (const ch of chs) {
-        items.push({
-          id:      encodeURIComponent(ch.name + "|" + ch.link).slice(0, 80),
-          ref:     channelRef(ch),
-          title:   ch.name,
-          cat:     cat.id,
-          catName: cat.name,
-          logo:    ch.logo,
+    } else if (cur && l.startsWith("#KODIPROP:")) {
+      const m = l.slice(10);
+      if (m.startsWith("inputstream.adaptive.license_key=")) cur.keys = clearKeys(m.slice(33));
+    } else if (l[0] === "#") {
+      continue;
+    } else if (cur) {
+      const p = parseLink(l);
+      if (/^https:\/\//i.test(p.url)) {
+        out.push({
+          name: cur.name || p.url,
+          logo: cur.logo,
+          ref: streamRef({ url: p.url, headers: Object.assign({}, cur.headers, p.headers), keys: cur.keys }),
         });
       }
-    } catch {}
+      cur = null;
+      if (out.length >= 400) break;
+    }
+  }
+  return out;
+}
+
+/** Canales de una categoría ([{name, logo, ref}]); null si la petición falló (no se cachea). */
+async function loadChannels(host, cat) {
+  const key = host + cat.id;
+  const hit = CH_CACHE.get(key);
+  if (hit && Date.now() - hit.at < CH_TTL) return hit.list;
+  let list = [];
+  try {
+    if (cat.type === "m3u") {
+      if (!/^https:\/\//i.test(cat.api)) return [];
+      const t = await apiText(cat.api);
+      if (t == null) return null;
+      list = parseM3u(t);
+    } else {
+      const arr = await apiJson(host + cat.api.replace(/^\/+/, ""));
+      if (arr === null) { CH_CACHE.set(key, { at: Date.now(), list: [] }); return []; }
+      if (Array.isArray(arr)) {
+        for (const x of arr) {
+          const c = unwrap(x, "channel");
+          if (!c || c.visible === false || !c.name || !/^[A-Za-z0-9_\/.\-]+$/.test(String(c.links || ""))) continue;
+          list.push({ name: String(c.name).trim(), logo: String(c.logo || ""), ref: "ak47://L/" + c.links });
+        }
+      }
+    }
+  } catch (e) {
+    kino.log(`[ak47] ${cat.name}: ${String(e).slice(0, 100)}`);
+    return null;
+  }
+  CH_CACHE.set(key, { at: Date.now(), list });
+  return list;
+}
+
+function toItem(ch, cat) {
+  return { id: "k" + hash(ch.ref), ref: ch.ref, title: ch.name, logo: ch.logo, cat: cat.id, catName: cat.name };
+}
+
+/** Sondea categorías [from, from+count) y devuelve las que tienen canales. */
+async function probe(host, cats, from, count) {
+  const batch = cats.slice(from, from + count);
+  const lists = await pool(batch, 6, (c) => loadChannels(host, c));
+  const found = [];
+  batch.forEach((c, i) => { if (lists[i] && lists[i].length) found.push({ cat: c, list: lists[i] }); });
+  return found;
+}
+
+function itemsOf(found, seen) {
+  const items = [];
+  for (const { cat, list } of found) {
+    for (const ch of list) {
+      const it = toItem(ch, cat);
+      if (seen.has(it.id + "|" + cat.id)) continue;
+      seen.add(it.id + "|" + cat.id);
+      items.push(it);
+    }
   }
   return items;
 }
 
-function channelCard(it) {
-  const img = it.logo
-    ? { type: "Image", url: it.logo, aspect: "16:9", fit: "cover", width: 80, height: 45,
-        fallback: { type: "Text", text: "📺", textAlign: "center" } }
-    : { type: "Text", text: "📺", width: 80, textAlign: "center" };
+// ─── Exports ─────────────────────────────────────────────────────────────────
+
+/** home(): una fila con los canales de las primeras categorías con señal. */
+export async function home() {
+  const { host, cats } = await loadCategories();
+  const found = await probe(host, cats, 0, PROBE_BATCH);
+  const items = [];
+  const ids = new Set();
+  for (const { cat, list } of found) {
+    for (const ch of list.slice(0, 30)) {
+      const it = toItem(ch, cat);
+      if (ids.has(it.id)) continue;
+      ids.add(it.id);
+      items.push(it);
+    }
+  }
+  if (!items.length) throw kino.error("unavailable", "no hay canales disponibles ahora");
+  return [{
+    id: "live-now",
+    title: "📺 Canales en vivo",
+    items: items.slice(0, 60).map((it) => ({
+      id: it.id, ref: it.ref, title: it.title, kind: "live",
+      ...(it.logo ? { poster: it.logo } : {}),
+    })),
+  }];
+}
+
+/** liveCategories(): las categorías con canales. */
+export async function liveCategories() {
+  const { host, cats } = await loadCategories();
+  const found = await probe(host, cats, 0, PROBE_BATCH);
+  const out = found.map(({ cat }) => ({ id: cat.id, title: cat.name, genre: "deportes" }));
+  return out.length ? out : [{ id: "otros", title: "Deportes", genre: "deportes" }];
+}
+
+/** liveChannels({categoryId}): los canales de ESA categoría. */
+export async function liveChannels(arg) {
+  const categoryId = arg && arg.categoryId;
+  const { host, cats } = await loadCategories();
+  const cat = cats.find((c) => c.id === categoryId);
+  if (!cat) return { items: [], next: null };
+  const list = (await loadChannels(host, cat)) || [];
+  return {
+    items: list.slice(0, 400).map((ch) => {
+      const it = toItem(ch, cat);
+      return { id: it.id, ref: it.ref, title: it.title, kind: "live", categoryId: cat.id, ...(it.logo ? { poster: it.logo } : {}) };
+    }),
+    next: null,
+  };
+}
+
+// ─── Resolve ─────────────────────────────────────────────────────────────────
+
+function mimeOf(url) {
+  if (/\.mpd(\?|$)/i.test(url)) return "application/dash+xml";
+  if (/\.(ts|mts)(\?|$)/i.test(url)) return "video/mp2t";
+  if (/\.mp4(\?|$)/i.test(url)) return "video/mp4";
+  return "application/x-mpegURL";
+}
+
+function finish(s) {
+  const out = { url: s.url, mime: mimeOf(s.url) };
+  if (s.headers && Object.keys(s.headers).length) out.headers = s.headers;
+  if (s.keys) out.drm = { type: "clearkey", keys: s.keys };
+  return out;
+}
+
+/** ¿Responde el manifiesto? Solo se comprueba .m3u8/.mpd (pequeños); lo demás se da por bueno. */
+async function alive(url, headers) {
+  if (!/\.(m3u8|mpd)(\?|$)/i.test(url)) return true;
+  try {
+    const r = await kino.fetch(url, { headers: headers || {} });
+    return !!r.ok;
+  } catch (e) { return false; }
+}
+
+async function resolveLinks(path) {
+  if (!/^[A-Za-z0-9_\/.\-]+$/.test(path)) throw kino.error("not_found", "ref inválido");
+  const { host } = await loadCategories();
+  const arr = await apiJson(host + path);
+  if (!Array.isArray(arr) || !arr.length) throw kino.error("unavailable", "Este canal no tiene señal disponible ahora.");
+
+  let tried = 0;
+  for (const x of arr) {
+    if (tried >= 6) break;
+    const o = unwrap(x, "");
+    if (!o || !o.link) continue;
+    const p = parseLink(o.link);
+    if (!/^https:\/\//i.test(p.url)) continue;
+    const keys = clearKeys(o.api);
+    let url = p.url;
+    if (!keys && /^https:\/\//i.test(String(o.api || ""))) {
+      try {
+        const t = ((await apiText(o.api)) || "").trim();
+        if (/^https:\/\/\S+$/.test(t)) url = t;
+      } catch (e) {}
+    }
+    tried++;
+    if (await alive(url, p.headers)) {
+      kino.log(`[ak47] resolve OK '${String(o.name || "").trim()}' ${keys ? "(clearkey) " : ""}${url.slice(0, 100)}`);
+      return finish({ url, headers: p.headers, keys });
+    }
+    kino.log(`[ak47] fuente caída '${String(o.name || "").trim()}'`);
+  }
+  throw kino.error("unavailable", "Este canal no tiene transmisión disponible ahora. Prueba con otro.");
+}
+
+export async function resolve(ref) {
+  const r = String(ref);
+  kino.log(`[ak47] resolve ${r.slice(0, 120)}`);
+  if (r.startsWith("ak47://L/")) return resolveLinks(r.slice(9));
+  if (r.startsWith("ak47://U/")) {
+    let o;
+    try { o = JSON.parse(decodeURIComponent(r.slice(9))); } catch (e) { throw kino.error("not_found", "ref inválido"); }
+    if (!o || !/^https:\/\//i.test(String(o.u || ""))) throw kino.error("not_found", "ref inválido");
+    return finish({ url: o.u, headers: o.h || {}, keys: o.k || null });
+  }
+  if (/^https:\/\//i.test(r)) return finish({ url: r, headers: {}, keys: null });
+  throw kino.error("not_found", "ref inválido");
+}
+
+// ─── Pantalla propia: tabs de categoría + buscador + botón (mismo diseño que rblive) ───
+
+async function loadScreen() {
+  const { host, cats } = await loadCategories(true);
+  const found = await probe(host, cats, 0, PROBE_BATCH);
+  const seen = new Set();
+  return { items: itemsOf(found, seen), all: cats, probed: PROBE_BATCH, host };
+}
+
+async function loadMore(st) {
+  const cats = st.all || [];
+  const found = await probe(st.host, cats, st.probed, PROBE_BATCH);
+  const seen = new Set((st.items || []).map((it) => it.id + "|" + it.cat));
+  const more = itemsOf(found, seen);
+  return { items: (st.items || []).concat(more), all: cats, probed: st.probed + PROBE_BATCH, host: st.host };
+}
+
+function visibleItems(items, tab, q) {
+  let list = items || [];
+  if (tab && tab !== "all") list = list.filter((it) => it.cat === tab);
+  if (q) {
+    const ql = q.toLowerCase();
+    list = list.filter((it) => (it.title || "").toLowerCase().includes(ql) || (it.catName || "").toLowerCase().includes(ql));
+  }
+  return list;
+}
+
+/** Una fila con el logo, el nombre y la categoría; al tocar, reproduce. */
+function channelRow(it) {
+  const logo = { type: "Image", aspect: "1:1", fit: "contain", width: 48, height: 48,
+    fallback: { type: "Text", text: "📺", textAlign: "center", style: "h3" } };
+  if (it.logo) logo.url = it.logo;
   return {
     type: "Card",
     variant: "filled",
-    padding: 10,
+    padding: 12,
     onTap: { go: { play: { ref: it.ref, kind: "live", id: it.id, title: it.title } } },
     children: [{
       type: "Row",
       crossAxisAlignment: "center",
       gap: 12,
       children: [
-        img,
+        logo,
         { type: "Column", flex: 1, gap: 4, children: [
-          { type: "Text", text: it.title, style: "h5", maxLines: 1 },
-          { type: "Text", text: it.catName, color: "muted", style: "caption" },
+          { type: "Text", text: it.title, style: "h5", maxLines: 2 },
+          { type: "Text", text: `📺 ${it.catName}`, color: "muted", style: "caption" },
         ] },
       ],
     }],
@@ -339,31 +463,29 @@ function channelCard(it) {
 }
 
 export async function screen({ state }) {
-  const s   = state || {};
-  const tab = s.tab || "all";
-  const q   = s.q   || "";
+  const s = state || {};
   const items = s.items;
+  const tab = s.tab || "all";
+  const q = s.q || "";
 
   const appBar = {
     type: "AppBar",
     mergeWithKinoBar: true,
     dense: true,
     leading: { type: "IconButton", icon: "close", labelText: "Cerrar", onPressed: { go: { close: true } } },
-    title: "AK47 Sports",
+    title: "En Vivo",
     actions: [
       { type: "IconButton", icon: "refresh", labelText: "Actualizar", onPressed: { event: "refresh" } },
     ],
   };
 
   const search = { type: "TextField", key: "q", kind: "search", value: q,
-    hint: "Buscar canal…", onChanged: { event: "search" } };
+    hint: "Buscar canal o categoría…", onChanged: { event: "search" } };
 
   let body;
   if (items == null) {
-    body = { type: "Column", padding: 12, gap: 12,
-      children: [search, { type: "CircularProgressIndicator", text: "Cargando canales…" }] };
+    body = { type: "Column", padding: 12, gap: 12, children: [search, { type: "CircularProgressIndicator", text: "Cargando…" }] };
   } else {
-    // Tabs por categoría
     const seen = new Set();
     const tabs = [{ value: "all", label: "Todos" }];
     for (const it of items) {
@@ -372,25 +494,15 @@ export async function screen({ state }) {
       tabs.push({ value: it.cat, label: it.catName });
     }
     if (tabs.length > 2) {
-      appBar.bottom = {
-        type: "TabBar", tabs,
-        value: tabs.some((t) => t.value === tab) ? tab : "all",
-        onChanged: { event: "tab" },
-      };
+      appBar.bottom = { type: "TabBar", tabs, value: tabs.some((t) => t.value === tab) ? tab : "all", onChanged: { event: "tab" } };
     }
 
-    let vis = items;
-    if (tab && tab !== "all") vis = vis.filter((it) => it.cat === tab);
-    if (q) {
-      const ql = q.toLowerCase();
-      vis = vis.filter((it) => (it.title || "").toLowerCase().includes(ql));
-    }
-
+    const vis = visibleItems(items, tab, q);
     const children = [search];
     if (!vis.length) {
-      children.push({ type: "emptyState", title: q ? "Sin resultados" : "Sin canales", icon: "live" });
+      children.push({ type: "emptyState", title: q ? "Sin resultados" : "Sin canales en vivo", icon: "live" });
     } else {
-      children.push({ type: "ListView", flex: 1, columns: 1, gap: 8, items: vis.map(channelCard) });
+      children.push({ type: "ListView", flex: 1, columns: 1, gap: 12, items: vis.slice(0, 300).map(channelRow) });
     }
     body = { type: "Column", padding: 12, gap: 12, children };
   }
@@ -398,23 +510,27 @@ export async function screen({ state }) {
   return { type: "Scaffold", appBar, body };
 }
 
+/**
+ * screenEvent(): open/refresh cargan (consultan Remote Config); tick no toca la red si ya hay datos;
+ * tab/search filtran, y un tab además sondea el siguiente lote de categorías.
+ */
 export async function screenEvent({ name, value, state }) {
   const s = state || {};
-  let items   = s.items;
-  let tab     = s.tab || "all";
-  let q       = s.q   || "";
+  let st = s.items ? { items: s.items, all: s.all, probed: s.probed || 0, host: s.host } : null;
+  let tab = s.tab || "all";
+  let q = s.q || "";
 
   if (name === "tab") {
     tab = String(value == null ? "all" : value);
+    if (st && st.probed < (st.all || []).length) st = await loadMore(st);
   } else if (name === "search") {
     q = String(value == null ? "" : value);
-  } else {
-    // open / tick / refresh
-    items = await loadScreenItems(name === "refresh");
+  } else if (name === "refresh" || !st) {
+    st = await loadScreen();
   }
-  if (!items) items = await loadScreenItems(false);
+  if (!st) st = await loadScreen();
 
-  const ans = { state: { items, tab, q } };
-  if (name === "refresh") ans.toast = `${items.length} canales cargados`;
+  const ans = { state: { items: st.items, all: st.all, probed: st.probed, host: st.host, tab, q } };
+  if (name === "refresh") ans.toast = "Lista actualizada";
   return ans;
 }
