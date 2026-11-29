@@ -1,0 +1,46 @@
+{
+  "id": "ak47sports",
+  "name": "AK47 Sports",
+  "version": "1.0.0",
+  "apiVersion": 19,
+  "entry": "plugin.js",
+  "author": "xuper-plugin",
+  "discoverable": true,
+  "description": "Canales deportivos en vivo: fútbol, cricket, basketball y más. Fuente: AK47 Sports.",
+  "categories": [
+    "live"
+  ],
+  "icon": "icon.png",
+  "color": "#dc2626",
+  "hosts": [
+    "zerohazaarop.store"
+  ],
+  "liveStreamHosts": "any",
+  "capabilities": [
+    "channels",
+    "home",
+    "resolve",
+    "screen"
+  ],
+  "screen": {
+    "label": "Canales",
+    "icon": "play",
+    "menuOpens": "screen",
+    "opensFrom": [
+      "menu",
+      "settings"
+    ],
+    "settingsButton": {
+      "label": "Ver Canales",
+      "labelEn": "View Channels"
+    },
+    "every": {
+      "ms": 300000,
+      "event": "tick"
+    }
+  },
+  "signature": {
+    "authorKey": "681128d1e13e1110d1745beb6eb521354ea3cafcbbb6649968b27c6c643b7993",
+    "value": "0b98f0862ae199dd153d2fae0c246952bd6a4e4ff0171d2fa98f40201d37ffbc9fbc6e5f50a0264eafc4336889cb47034ff0b060226d7e6e01b9ed78976ac007"
+  }
+}
