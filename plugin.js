@@ -456,6 +456,7 @@ async function resolveDirect(watchUrl) {
     const dec = rot47Bytes(bodyBytes(r));
     const m = dec.match(/https?:\/\/[^\s"'\x00-\x1f]+?\.m3u8(?:\?[^\s"'\x00-\x1f]*)?/);
     if (m) {
+      if (!(await segmentsWork(m[0], STREAM_HDRS))) { kino.log(`[rblive] directo: canal '${ch.name}' con segmentos rotos, pruebo otro`); continue; }
       kino.log(`[rblive] directo OK canal '${ch.name}' → ${m[0].slice(0, 110)}`);
       return { url: m[0], mime: "application/x-mpegURL", headers: STREAM_HDRS };
     }
@@ -470,6 +471,31 @@ async function resolveDirect(watchUrl) {
  * propio JS (tokens sfver, firma, el check anti-bot "oklp"), y captura el .m3u8 con sus headers.
  * ref = URL de la página del partido (ver matchWatchUrl).
  */
+/** ¿Se puede bajar el primer segmento del .m3u8? El CDN a veces entrega playlists cuyos segmentos redirigen en bucle. */
+async function segmentsWork(url, headers) {
+  try {
+    let base = url;
+    let text = "";
+    for (let hop = 0; hop < 2; hop++) {
+      const r = await kino.fetch(base, { headers: headers || {} });
+      if (!r.ok) return false;
+      text = r.text();
+      const line = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l && l[0] !== "#");
+      if (!line) return false;
+      const next = /^https?:\/\//i.test(line) ? line
+        : line[0] === "/" ? base.replace(/^(https?:\/\/[^/]+).*$/i, "$1") + line
+        : base.replace(/[?#].*$/, "").replace(/[^/]*$/, "") + line;
+      if (/\.m3u8(\?|$)/i.test(line)) { base = next; continue; }
+      const s = await kino.fetch(next, { headers: headers || {} });
+      return !!s.ok;
+    }
+    return false;
+  } catch (e) {
+    kino.log(`[rblive] segmentsWork: ${String(e).slice(0, 100)}`);
+    return false;
+  }
+}
+
 async function resolveRb(ref) {
   const watchUrl = String(ref);
   if (!/^https:\/\//.test(watchUrl)) throw kino.error("not_found", "invalid ref");
@@ -479,7 +505,9 @@ async function resolveRb(ref) {
   // 1) Resolve directo (rápido). Ante cualquier fallo, cae al WebView.
   try {
     const direct = await resolveDirect(watchUrl);
-    if (direct) return direct;
+    if (direct) {
+      return direct;
+    }
   } catch (e) {
     kino.log(`[rblive] directo excepción: ${String(e).slice(0, 120)}`);
   }
