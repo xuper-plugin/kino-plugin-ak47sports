@@ -1,7 +1,7 @@
 {
   "id": "ak47sports",
   "name": "Deportes en Vivo",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "apiVersion": 24,
   "entry": "plugin.js",
   "author": "xuper-plugin",
@@ -53,7 +53,7 @@
   },
   "signature": {
     "authorKey": "681128d1e13e1110d1745beb6eb521354ea3cafcbbb6649968b27c6c643b7993",
-    "value": "2821724fe3e249385e2e6b7103fff41e901af692e508e562535d42960f783a09d2d524f5fa2d1113162a3178f380a44476a1f5238321046b8fe4c4611726e20c"
+    "value": "f43ccf82916f09154866c12253cef3bdb88999522e46c8ea44c3d3a44c31816515edb88aea2087fed418ae704d60581ee26694c385ce16ed92f093fa2aa88908"
   },
   "browser": true
 }
