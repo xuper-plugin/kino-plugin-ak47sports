@@ -767,7 +767,7 @@ function parseM3u(text) {
         });
       }
       cur = null;
-      if (out.length >= 400) break;
+      if (out.length >= 6000) break;
     }
   }
   return out;
@@ -810,11 +810,44 @@ function toItem(ch, cat) {
 
 /** Sondea categorías [from, from+count) y devuelve las que tienen canales. */
 async function probe(host, cats, from, count) {
-  const batch = cats.slice(from, from + count);
+  const batch = aliveCats(cats).slice(from, from + count);
   const lists = await pool(batch, 6, (c) => loadChannels(host, c));
   const found = [];
-  batch.forEach((c, i) => { if (lists[i] && lists[i].length) found.push({ cat: c, list: lists[i] }); });
+  const dead = [];
+  batch.forEach((c, i) => {
+    if (lists[i] && lists[i].length) found.push({ cat: c, list: lists[i] });
+    else if (lists[i]) dead.push(c.id);                 // lista vacía o archivo inexistente (null = fallo de red: no se marca)
+  });
+  markDead(dead);
   return found;
+}
+
+// Categorías muertas (el servidor devuelve la página "Welcome" o una lista vacía): hoy 97 de 120. Se recuerdan 6 h para no
+// volver a pedirlas en cada apertura y dejar presupuesto de peticiones a las que sí tienen canales.
+const DEAD_KEY = "ak47-dead";
+const DEAD_TTL = 6 * 60 * 60 * 1000;
+
+function deadMap() {
+  try {
+    const o = JSON.parse(kino.storage.get(DEAD_KEY) || "{}");
+    const now = Date.now();
+    const out = {};
+    for (const k in o) if (now - o[k] < DEAD_TTL) out[k] = o[k];
+    return out;
+  } catch (e) { return {}; }
+}
+
+function markDead(ids) {
+  if (!ids.length) return;
+  const m = deadMap();
+  const now = Date.now();
+  ids.forEach((id) => { m[id] = now; });
+  try { kino.storage.set(DEAD_KEY, JSON.stringify(m)); } catch (e) {}
+}
+
+function aliveCats(cats) {
+  const m = deadMap();
+  return cats.filter((c) => !m[c.id]);
 }
 
 function itemsOf(found, seen) {
@@ -1008,7 +1041,7 @@ export async function resolve(ref) {
 
 const STATE_MAX = 54000;
 const MIX_PER_CAT = 6;
-const CUR_MAX = 150;
+const PAGE = 100;                    // canales por página en una pestaña de AK47 (el resto se alcanza con Anterior / Siguiente)
 const RB_MAX = 90;
 const RB_PREFIX = "https://www.rbtvplus18.website/es/";
 
@@ -1032,8 +1065,11 @@ function addMix(st, found) {
 
 function fit(st) {
   let n = JSON.stringify(st).length;
-  while (n > STATE_MAX && ["res", "cur", "mix", "rb"].some((k) => st[k] && st[k].length > 20)) {
-    for (const k of ["res", "cur", "mix", "rb"]) if (st[k] && st[k].length > 20) st[k].length = Math.floor(st[k].length * 0.85);
+  // Se recorta primero lo que no es la página visible (res, mix, rb) y solo al final la lista actual.
+  while (n > STATE_MAX) {
+    const k = ["res", "mix", "rb", "cur"].find((x) => st[x] && st[x].length > 20);
+    if (!k) break;
+    st[k].length = Math.max(20, Math.floor(st[k].length * 0.8));
     n = JSON.stringify(st).length;
   }
   return st;
@@ -1049,7 +1085,8 @@ async function loadScreen(prev) {
     loadRb(true),
     rbSafe(async () => {
       const { host, cats } = await loadCategories(true);
-      return { host, cats, found: await probe(host, cats, 0, PROBE_BATCH) };
+      const alive = aliveCats(cats);
+      return { host, cats: alive, found: await probe(host, alive, 0, PROBE_BATCH) };
     }, "ak screen"),
   ]);
   const st = { rb, host: ak ? ak.host : "", all: ak ? ak.cats.slice(PROBE_BATCH).map((c) => [c.id, c.name, c.type, c.api]) : [],
@@ -1067,18 +1104,19 @@ function validTab(st) {
 async function loadMore(st) {
   if (!st.host) return;
   const batch = st.all.splice(0, PROBE_BATCH).map(([id, name, type, api]) => ({ id, name, type, api }));
-  const lists = await pool(batch, 6, (c) => loadChannels(st.host, c));
-  const found = [];
-  batch.forEach((c, i) => { if (lists[i] && lists[i].length) found.push({ cat: c, list: lists[i] }); });
-  addMix(st, found);
+  addMix(st, await probe(st.host, batch, 0, PROBE_BATCH));
 }
 
 async function loadCur(st, catId) {
   const t = st.tabs.find((x) => x[0] === catId);
   st.cur = [];
+  st.tot = 0;
   if (!t || !st.host) return;
   const list = (await loadChannels(st.host, { id: t[0], name: t[1], type: t[2], api: t[3] })) || [];
-  st.cur = list.slice(0, CUR_MAX).map((ch) => pack(ch, catId));
+  st.tot = list.length;
+  const pages = Math.max(1, Math.ceil(list.length / PAGE));
+  st.pg = Math.min(Math.max(0, st.pg || 0), pages - 1);
+  st.cur = list.slice(st.pg * PAGE, (st.pg + 1) * PAGE).map((ch) => pack(ch, catId));
 }
 
 /** Búsqueda sobre todo lo ya descargado en esta sesión (caché en memoria) + el mix de canales. */
@@ -1210,6 +1248,15 @@ export async function screen({ state }) {
     if (!vis.length) {
       children.push({ type: "emptyState", title: q ? "Sin resultados" : "Nada en vivo ahora", icon: "live" });
     } else {
+      const pages = Math.max(1, Math.ceil((s.tot || 0) / PAGE));
+      if (!q && tab !== "all" && s.tabs.some((t) => t[0] === tab) && pages > 1) {
+        const pg = s.pg || 0;
+        const pager = [];
+        if (pg > 0) pager.push({ type: "TextButton", labelText: "‹ Anterior", onPressed: { event: "pgprev" } });
+        pager.push({ type: "Text", text: `Página ${pg + 1} de ${pages} · ${s.tot} canales`, color: "muted", style: "caption", flex: 1, textAlign: "center" });
+        if (pg < pages - 1) pager.push({ type: "TextButton", labelText: "Siguiente ›", onPressed: { event: "pgnext" } });
+        children.push({ type: "Row", crossAxisAlignment: "center", gap: 8, children: pager });
+      }
       children.push({ type: "ListView", flex: 1, columns: 1, gap: 12, items: vis.map((it) => (it.k === "m" ? matchRow(it) : channelRow(it))) });
     }
     body = { type: "Column", padding: 12, gap: 12, children };
@@ -1233,13 +1280,18 @@ export async function screenEvent({ name, value, state }) {
   } else if (name === "tick") {
     const rb = await loadRb(false);
     if (rb.length) st.rb = rb;
+    if (st.all.length) await loadMore(st);               // sigue descubriendo categorías en segundo plano
   } else if (name === "tab") {
     st.tab = String(value == null ? "all" : value);
     st.q = "";
     st.res = null;
+    st.pg = 0;
     if (st.all.length) await loadMore(st);
     if (st.tabs.some((t) => t[0] === st.tab)) await loadCur(st, st.tab);
     else st.cur = [];
+  } else if (name === "pgnext" || name === "pgprev") {
+    st.pg = Math.max(0, (st.pg || 0) + (name === "pgnext" ? 1 : -1));
+    if (st.tabs.some((t) => t[0] === st.tab)) await loadCur(st, st.tab);
   } else if (name === "search") {
     st.q = String(value == null ? "" : value);
     st.res = st.q ? searchLoaded(st, st.q) : null;
