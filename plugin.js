@@ -1041,6 +1041,7 @@ export async function resolve(ref) {
 
 const STATE_MAX = 54000;
 const MIX_PER_CAT = 6;
+const CUR_BYTES = 18000;            // presupuesto del estado para la página visible: se llena por tamaño, nunca se recorta
 const PAGE = 100;                    // canales por página en una pestaña de AK47 (el resto se alcanza con Anterior / Siguiente)
 const RB_MAX = 90;
 const RB_PREFIX = "https://www.rbtvplus18.website/es/";
@@ -1067,9 +1068,9 @@ function fit(st) {
   let n = JSON.stringify(st).length;
   // Se recorta primero lo que no es la página visible (res, mix, rb) y solo al final la lista actual.
   while (n > STATE_MAX) {
-    const k = ["res", "mix", "rb", "cur"].find((x) => st[x] && st[x].length > 20);
-    if (!k) break;
-    st[k].length = Math.max(20, Math.floor(st[k].length * 0.8));
+    const k = ["res", "mix", "rb"].find((x) => st[x] && st[x].length > 10);
+    if (!k) break;                                        // la página visible (cur) no se recorta: se arma ya dentro de su presupuesto
+    st[k].length = Math.max(10, Math.floor(st[k].length * 0.8));
     n = JSON.stringify(st).length;
   }
   return st;
@@ -1114,9 +1115,23 @@ async function loadCur(st, catId) {
   if (!t || !st.host) return;
   const list = (await loadChannels(st.host, { id: t[0], name: t[1], type: t[2], api: t[3] })) || [];
   st.tot = list.length;
-  const pages = Math.max(1, Math.ceil(list.length / PAGE));
-  st.pg = Math.min(Math.max(0, st.pg || 0), pages - 1);
-  st.cur = list.slice(st.pg * PAGE, (st.pg + 1) * PAGE).map((ch) => pack(ch, catId));
+  // Páginas por tamaño: offs[i] = índice del primer canal de la página i (se aprende al recorrerlas).
+  if (!Array.isArray(st.offs) || !st.offs.length) st.offs = [0];
+  st.pg = Math.min(Math.max(0, st.pg || 0), st.offs.length - 1);
+  const start = Math.min(st.offs[st.pg], Math.max(0, list.length - 1));
+  let bytes = 0;
+  const page = [];
+  for (let i = start; i < list.length && page.length < PAGE; i++) {
+    const it = pack(list[i], catId);
+    const n = JSON.stringify(it).length + 1;
+    if (page.length && bytes + n > CUR_BYTES) break;
+    page.push(it);
+    bytes += n;
+  }
+  st.cur = page;
+  st.from = start;
+  st.offs.length = st.pg + 1;
+  if (start + page.length < list.length) st.offs.push(start + page.length);
 }
 
 /** Búsqueda sobre todo lo ya descargado en esta sesión (caché en memoria) + el mix de canales. */
@@ -1248,13 +1263,13 @@ export async function screen({ state }) {
     if (!vis.length) {
       children.push({ type: "emptyState", title: q ? "Sin resultados" : "Nada en vivo ahora", icon: "live" });
     } else {
-      const pages = Math.max(1, Math.ceil((s.tot || 0) / PAGE));
-      if (!q && tab !== "all" && s.tabs.some((t) => t[0] === tab) && pages > 1) {
-        const pg = s.pg || 0;
+      const from = s.from || 0;
+      const to = from + (s.cur ? s.cur.length : 0);
+      if (!q && tab !== "all" && s.tabs.some((t) => t[0] === tab) && (from > 0 || to < (s.tot || 0))) {
         const pager = [];
-        if (pg > 0) pager.push({ type: "TextButton", labelText: "‹ Anterior", onPressed: { event: "pgprev" } });
-        pager.push({ type: "Text", text: `Página ${pg + 1} de ${pages} · ${s.tot} canales`, color: "muted", style: "caption", flex: 1, textAlign: "center" });
-        if (pg < pages - 1) pager.push({ type: "TextButton", labelText: "Siguiente ›", onPressed: { event: "pgnext" } });
+        if (from > 0) pager.push({ type: "TextButton", labelText: "‹ Anterior", onPressed: { event: "pgprev" } });
+        pager.push({ type: "Text", text: `${from + 1}–${to} de ${s.tot} canales`, color: "muted", style: "caption", flex: 1, textAlign: "center" });
+        if (to < s.tot) pager.push({ type: "TextButton", labelText: "Siguiente ›", onPressed: { event: "pgnext" } });
         children.push({ type: "Row", crossAxisAlignment: "center", gap: 8, children: pager });
       }
       children.push({ type: "ListView", flex: 1, columns: 1, gap: 12, items: vis.map((it) => (it.k === "m" ? matchRow(it) : channelRow(it))) });
@@ -1286,6 +1301,7 @@ export async function screenEvent({ name, value, state }) {
     st.q = "";
     st.res = null;
     st.pg = 0;
+    st.offs = [0];
     if (st.all.length) await loadMore(st);
     if (st.tabs.some((t) => t[0] === st.tab)) await loadCur(st, st.tab);
     else st.cur = [];
