@@ -1136,7 +1136,7 @@ function matchRow(it) {
     return n;
   };
   return {
-    type: "Card", variant: "filled", padding: 12,
+    type: "Card", variant: "filled", padding: 12, border: { width: 2, color: "secondary" }, badge: { text: "RB", color: "secondary" },
     onTap: { go: { play: { ref: it.ref, kind: "live", id: it.id, title: it.title } } },
     children: [{
       type: "Row", crossAxisAlignment: "center", gap: 12,
@@ -1146,7 +1146,7 @@ function matchRow(it) {
         logo(it.away),
         { type: "Column", flex: 1, gap: 4, children: [
           { type: "Text", text: it.title, style: "h5", maxLines: 2 },
-          { type: "Text", text: `${it.icon} ${it.catName}`, color: "muted", style: "caption" },
+          { type: "Text", text: `${it.icon} ${it.catName}`, color: "secondary", style: "caption" },
         ] },
       ],
     }],
@@ -1159,7 +1159,7 @@ function channelRow(it) {
     fallback: { type: "Text", text: "📺", textAlign: "center", style: "h3" } };
   if (it.logo) logo.url = it.logo;
   return {
-    type: "Card", variant: "filled", padding: 12,
+    type: "Card", variant: "filled", padding: 12, border: { width: 2, color: "primary" }, badge: { text: "AK", color: "primary" },
     onTap: { go: { play: { ref: it.ref, kind: "live", id: it.id, title: it.title } } },
     children: [{
       type: "Row", crossAxisAlignment: "center", gap: 12,
@@ -1167,7 +1167,7 @@ function channelRow(it) {
         logo,
         { type: "Column", flex: 1, gap: 4, children: [
           { type: "Text", text: it.title, style: "h5", maxLines: 2 },
-          { type: "Text", text: `📺 ${it.catName}`, color: "muted", style: "caption" },
+          { type: "Text", text: `📺 ${it.catName}`, color: "primary", style: "caption" },
         ] },
       ],
     }],
