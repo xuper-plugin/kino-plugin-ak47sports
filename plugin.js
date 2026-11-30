@@ -403,6 +403,8 @@ function rot47Bytes(b) {
  *  3. ROT47(body) → el .m3u8 (host fhlsport…). Va por apis-data, NO por el muro "oklp" de /channel/detail.
  * Devuelve {url, mime, headers} o null si algo falla (entonces resolve cae al WebView).
  */
+let RB_NO_CHANNELS = false;   // resolveDirect lo activa cuando match/detail no trae ningún canal
+
 async function resolveDirect(watchUrl) {
   const mid = (watchUrl.match(/-(\d{6,8})\//) || [])[1];
   const seg = (watchUrl.match(/\/es\/([a-z-]+)\//) || [])[1];
@@ -446,7 +448,7 @@ async function resolveDirect(watchUrl) {
     }
   }
   kino.log(`[rblive] directo: m${mid} sport=${sport} geo=${cont}/${ctry} → ${chans.length} canales`);
-  if (!chans.length) return null;
+  if (!chans.length) { RB_NO_CHANNELS = true; return null; }   // la API no tiene señal para este partido
 
   // probar cada canal hasta obtener un .m3u8
   for (const ch of chans) {
@@ -498,6 +500,7 @@ async function segmentsWork(url, headers) {
 
 async function resolveRb(ref) {
   const watchUrl = String(ref);
+  RB_NO_CHANNELS = false;
   if (!/^https:\/\//.test(watchUrl)) throw kino.error("not_found", "invalid ref");
 
   kino.log(`[rblive] resolve ${watchUrl}`);
@@ -516,9 +519,11 @@ async function resolveRb(ref) {
   // (justo al límite del timeout). Sólo se reintenta si la página se movió (redirección o
   // varias peticiones) pero no alcanzó a soltar el stream; un partido realmente fuera de
   // línea no da señales y no vale la pena hacer esperar otros 24 s al usuario.
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  // Si la API dijo "0 canales", el WebView casi nunca encuentra nada: un solo intento corto (falla en ~10 s, no en ~50 s).
+  const maxAttempts = RB_NO_CHANNELS ? 1 : 2;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     // sin "match": usa el patrón de medios por defecto (m3u8, mpd, mp4, /hls/…) para no perder nada.
-    const opts = { timeoutMs: 24000 };
+    const opts = { timeoutMs: RB_NO_CHANNELS ? 10000 : 24000 };
     if (kino.browser.captureAll) { opts.captureAll = true; opts.returnCookiesOnTimeout = true; }
     const cap = await kino.browser.capture(watchUrl, opts) || {};
 
@@ -537,7 +542,8 @@ async function resolveRb(ref) {
       };
     }
 
-    const movedOn = (cap.finalUrl && cap.finalUrl !== watchUrl) || reqs.length > 3;
+    // Solo cuenta como "avanzó" si la página hizo peticiones de verdad; un simple cambio de dominio no basta.
+    const movedOn = reqs.length > 3;
     if (attempt === 1 && cap.timedOut && movedOn) {
       kino.log(`[rblive] reintento: la página cargó pero el stream no disparó a tiempo`);
       continue;
