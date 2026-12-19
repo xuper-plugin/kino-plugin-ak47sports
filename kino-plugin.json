@@ -1,7 +1,7 @@
 {
   "id": "ak47sports",
   "name": "Deportes en Vivo",
-  "version": "2.0.7",
+  "version": "2.1.0",
   "apiVersion": 24,
   "entry": "plugin.js",
   "author": "xuper-plugin",
