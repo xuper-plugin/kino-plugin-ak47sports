@@ -11,6 +11,7 @@
     "live"
   ],
   "icon": "icon.png",
+  "screenshots": ["previews/1.jpg", "previews/2.jpg", "previews/3.jpg"],
   "color": "#dc2626",
   "hosts": [
     "firebaseremoteconfig.googleapis.com",
